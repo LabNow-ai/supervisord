@@ -11,7 +11,9 @@ Discussion and contributions are welcome:
 [![Join the Discord Chat](https://img.shields.io/badge/Discuss_on-Discord-green)](https://discord.gg/kHUzgQxgbJ)
 [![Open an Issue on GitHub](https://img.shields.io/github/issues/LabNow-ai/supervisord)](https://github.com/LabNow-ai/supervisord/issues)
 
-## Why this project? [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/LabNow-ai/supervisord)
+## Why this project? [DeepWiki](https://deepwiki.com/LabNow-ai/supervisord)
+
+This project is forked from [ochinchina/supervisord](https://github.com/ochinchina/supervisord), with thanks to its maintainers and contributors.
 
 The Python version [supervisord](http://supervisord.org) is a widely-used and powerful tool to manage the processes, yet the python environment required by it, in some situation, for example in the docker environment, is too big for us (same for `pm2` and NodeJS).
 

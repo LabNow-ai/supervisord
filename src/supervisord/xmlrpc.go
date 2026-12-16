@@ -2,29 +2,33 @@ package main
 
 import (
 	"crypto/sha1" //nolint:gosec
+	"crypto/subtle"
+	"crypto/tls"
 	"encoding/hex"
 	"io"
-	"io/ioutil"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
-
-	"supervisord/process"
+	"sync"
 
 	"github.com/gorilla/rpc"
 	"github.com/ochinchina/gorilla-xmlrpc/xml"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	log "github.com/sirupsen/logrus"
+	"golang.org/x/crypto/bcrypt"
+	"supervisord/process"
+	"supervisord/util"
 )
 
 // XMLRPC mange the XML RPC servers
 // start XML RPC servers to accept the XML RPC request from client side
 type XMLRPC struct {
-	// all the listeners to accept the XML RPC request
-	listeners map[string]net.Listener
+	mu            sync.Mutex
+	listeners     map[string]net.Listener
+	procCollector prometheus.Collector
 }
 
 type httpBasicAuth struct {
@@ -35,36 +39,56 @@ type httpBasicAuth struct {
 
 // create a new HttpBasicAuth object with username, password and the http request handler
 func newHTTPBasicAuth(user string, password string, handler http.Handler) *httpBasicAuth {
-	if user != "" && password != "" {
-		log.Debug("require authentication")
-	}
 	return &httpBasicAuth{user: user, password: password, handler: handler}
 }
 
 func (h *httpBasicAuth) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.user == "" || h.password == "" {
-		log.Debug("no auth required")
 		h.handler.ServeHTTP(w, r)
 		return
 	}
 	username, password, ok := r.BasicAuth()
-	if ok && username == h.user {
-		if strings.HasPrefix(h.password, "{SHA}") {
-			log.Debug("auth with SHA")
-			hash := sha1.New() //nolint:gosec
-			io.WriteString(hash, password)
-			if hex.EncodeToString(hash.Sum(nil)) == h.password[5:] {
-				h.handler.ServeHTTP(w, r)
-				return
-			}
-		} else if password == h.password {
-			log.Debug("Auth with normal password")
+	if ok {
+		// check both so a wrong username costs the same as a wrong password
+		userOK := secureCompare(username, h.user)
+		passwordOK := h.checkPassword(password)
+		if userOK && passwordOK {
 			h.handler.ServeHTTP(w, r)
 			return
 		}
 	}
 	w.Header().Set("WWW-Authenticate", "Basic realm=\"supervisor\"")
 	w.WriteHeader(401)
+}
+
+// isBcryptHash reports whether password is a bcrypt hash such as the ones
+// produced by "htpasswd -B"
+func isBcryptHash(password string) bool {
+	for _, prefix := range []string{"$2a$", "$2b$", "$2y$"} {
+		if strings.HasPrefix(password, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkPassword reports whether password matches the configured password,
+// which is either a bcrypt hash, "{SHA}" followed by the hex SHA-1 digest,
+// or plaintext
+func (h *httpBasicAuth) checkPassword(password string) bool {
+	if isBcryptHash(h.password) {
+		return bcrypt.CompareHashAndPassword([]byte(h.password), []byte(password)) == nil
+	}
+	if strings.HasPrefix(h.password, "{SHA}") {
+		sum := sha1.Sum([]byte(password)) //nolint:gosec
+		return secureCompare(hex.EncodeToString(sum[:]), h.password[5:])
+	}
+	return secureCompare(password, h.password)
+}
+
+// secureCompare compares two strings in constant time
+func secureCompare(a, b string) bool {
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
 // NewXMLRPC create a new XML RPC object
@@ -75,6 +99,8 @@ func NewXMLRPC() *XMLRPC {
 // Stop network listening
 func (p *XMLRPC) Stop() {
 	log.Info("stop listening")
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	for _, listener := range p.listeners {
 		listener.Close()
 	}
@@ -85,16 +111,18 @@ func (p *XMLRPC) Stop() {
 // must provide user and password for basic authentication when making an XML RPC request.
 func (p *XMLRPC) StartUnixHTTPServer(user string, password string, listenAddr string, s *Supervisor, startedCb func()) {
 	os.Remove(listenAddr)
-	p.startHTTPServer(user, password, "unix", listenAddr, s, startedCb)
+	p.startHTTPServer(user, password, "unix", listenAddr, s, make(map[string]*NodeLoginInfo), startedCb)
 }
 
 // StartInetHTTPServer start http server on tcp with path listenAddr. If both user and password are not empty, the user
 // must provide user and password for basic authentication when making an XML RPC request.
-func (p *XMLRPC) StartInetHTTPServer(user string, password string, listenAddr string, s *Supervisor, startedCb func()) {
-	p.startHTTPServer(user, password, "tcp", listenAddr, s, startedCb)
+func (p *XMLRPC) StartInetHTTPServer(user string, password string, listenAddr string, s *Supervisor, remoteSupervisors map[string]*NodeLoginInfo, startedCb func()) {
+	p.startHTTPServer(user, password, "tcp", listenAddr, s, remoteSupervisors, startedCb)
 }
 
 func (p *XMLRPC) isHTTPServerStartedOnProtocol(protocol string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	_, ok := p.listeners[protocol]
 	return ok
 }
@@ -105,7 +133,7 @@ func readFile(path string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	b, err := ioutil.ReadAll(f)
+	b, err := io.ReadAll(f)
 	if err != nil {
 		return nil, err
 	}
@@ -114,7 +142,7 @@ func readFile(path string) ([]byte, error) {
 }
 
 func getProgramConfigPath(programName string, s *Supervisor) string {
-	c := s.config.GetProgram(programName)
+	c := s.activeConfig.GetProgram(programName)
 	if c == nil {
 		return ""
 	}
@@ -124,7 +152,21 @@ func getProgramConfigPath(programName string, s *Supervisor) string {
 }
 
 func readLogHtml(writer http.ResponseWriter, request *http.Request) {
-	b, err := readFile("webgui/log.html")
+
+	var b []byte
+	var err error
+
+	if HTTP != nil {
+		var file http.File
+		file, err = HTTP.Open("log.html")
+		if err == nil {
+			defer file.Close()
+			b, err = io.ReadAll(file)
+		}
+	} else {
+		b, err = readFile("webgui/log.html")
+	}
+
 	if err != nil {
 		writer.WriteHeader(http.StatusNotFound)
 		return
@@ -134,20 +176,32 @@ func readLogHtml(writer http.ResponseWriter, request *http.Request) {
 	writer.Write(b)
 }
 
-func (p *XMLRPC) startHTTPServer(user string, password string, protocol string, listenAddr string, s *Supervisor, startedCb func()) {
+func (p *XMLRPC) startHTTPServer(user string, password string, protocol string, listenAddr string, s *Supervisor, remoteSupervisors map[string]*NodeLoginInfo, startedCb func()) {
 	if p.isHTTPServerStartedOnProtocol(protocol) {
 		startedCb()
 		return
 	}
-	procCollector := process.NewProcCollector(s.procMgr)
-	prometheus.Register(procCollector)
+	if user != "" && strings.HasPrefix(password, "{SHA}") {
+		log.WithFields(log.Fields{"addr": listenAddr, "protocol": protocol}).Warn("{SHA} password is an unsalted SHA-1 digest and unsuitable for password storage, use a bcrypt hash (htpasswd -nB) instead")
+	}
+	// Unregister any previously registered collector before creating a new one
+	// so that config reloads don't accumulate stale collectors.
+	p.mu.Lock()
+	if p.procCollector != nil {
+		prometheus.Unregister(p.procCollector)
+	}
+	p.procCollector = process.NewProcCollector(s.procMgr)
+	prometheus.Register(p.procCollector)
+	p.mu.Unlock()
 	mux := http.NewServeMux()
 	mux.Handle("/RPC2", newHTTPBasicAuth(user, password, p.createRPCServer(s)))
 
-	progRestHandler := NewSupervisorRestful(s).CreateProgramHandler()
+	supervisorRestful := NewSupervisorRestful(s).AddRemoteSupervisors(remoteSupervisors)
+
+	progRestHandler := supervisorRestful.CreateProgramHandler()
 	mux.Handle("/program/", newHTTPBasicAuth(user, password, progRestHandler))
 
-	supervisorRestHandler := NewSupervisorRestful(s).CreateSupervisorHandler()
+	supervisorRestHandler := supervisorRestful.CreateSupervisorHandler()
 	mux.Handle("/supervisor/", newHTTPBasicAuth(user, password, supervisorRestHandler))
 
 	// 有bug已弃用
@@ -177,7 +231,7 @@ func (p *XMLRPC) startHTTPServer(user string, password string, protocol string, 
 	mux.Handle("/metrics", promhttp.Handler())
 
 	// 注册日志路由,可以查看日志目录
-	entryList := s.config.GetPrograms()
+	entryList := s.activeConfig.GetPrograms()
 	for _, c := range entryList {
 		realName := c.GetProgramName()
 		if realName == "" {
@@ -189,21 +243,61 @@ func (p *XMLRPC) startHTTPServer(user string, password string, protocol string, 
 			continue
 		}
 		dir := filepath.Dir(filePath)
-		mux.Handle("/log/"+realName+"/", http.StripPrefix("/log/"+realName+"/", http.FileServer(http.Dir(dir))))
+		prefix := "/log/" + realName + "/"
+		mux.Handle(prefix, newHTTPBasicAuth(user, password,
+			http.StripPrefix(prefix, http.FileServer(http.Dir(dir)))))
 	}
 
-	listener, err := net.Listen(protocol, listenAddr)
+	listener, err := p.createListener(protocol, listenAddr, s)
 	if err == nil {
 		log.WithFields(log.Fields{"addr": listenAddr, "protocol": protocol}).Info("success to listen on address")
+		p.mu.Lock()
 		p.listeners[protocol] = listener
+		p.mu.Unlock()
 		startedCb()
 		http.Serve(listener, mux)
 	} else {
 		startedCb()
 		log.WithFields(log.Fields{"addr": listenAddr, "protocol": protocol}).Fatal("fail to listen on address")
+
 	}
 
 }
+
+func (p *XMLRPC) createListener(protocol, listenAddr string, s *Supervisor) (net.Listener, error) {
+	if protocol == "tcp" {
+		if inetHttpServerConfig, ok := s.activeConfig.GetInetHTTPServer(); ok {
+			tlsEnabled := inetHttpServerConfig.GetBool("tls_enable", false)
+			if tlsEnabled {
+				minVersion := inetHttpServerConfig.GetString("tls_min_version", "TLSv1.2")
+				clientAuth := inetHttpServerConfig.GetBool("tls_client_auth", true)
+				certFile := inetHttpServerConfig.GetString("tls_certfile", "")
+				keyFile := inetHttpServerConfig.GetString("tls_keyfile", "")
+				caCertFile := inetHttpServerConfig.GetString("tls_cacertfile", "")
+				serverCert, err := tls.LoadX509KeyPair(certFile, keyFile)
+				if err == nil {
+					tlsConfig := &tls.Config{
+						Certificates: []tls.Certificate{serverCert},
+						ClientAuth:   util.ToClientAuth(clientAuth),
+						MinVersion:   util.ToTLSVersion(minVersion),
+					}
+					clientCAPool, err := util.LoadCACert(caCertFile)
+					if err == nil {
+						tlsConfig.ClientCAs = clientCAPool
+					}
+					ln, err := tls.Listen(protocol, listenAddr, tlsConfig)
+					if err == nil {
+						return ln, nil
+					}
+				}
+			}
+
+		}
+
+	}
+	return net.Listen(protocol, listenAddr)
+}
+
 func (p *XMLRPC) createRPCServer(s *Supervisor) *rpc.Server {
 	RPC := rpc.NewServer()
 	xmlrpcCodec := xml.NewCodec()
@@ -242,5 +336,7 @@ func (p *XMLRPC) createRPCServer(s *Supervisor) *rpc.Server {
 	xmlrpcCodec.RegisterAlias("supervisor.tailProcessStderrLog", "Supervisor.TailProcessStderrLog")
 	xmlrpcCodec.RegisterAlias("supervisor.clearProcessLogs", "Supervisor.ClearProcessLogs")
 	xmlrpcCodec.RegisterAlias("supervisor.clearAllProcessLogs", "Supervisor.ClearAllProcessLogs")
+	xmlrpcCodec.RegisterAlias("supervisor.uploadConfig", "Supervisor.UploadConfig")
+
 	return RPC
 }

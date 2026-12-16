@@ -2,13 +2,129 @@ package events
 
 import (
 	"bufio"
+	"container/list"
 	"fmt"
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+// TestEventListenerStopUnblocksWait verifies that stop() wakes a goroutine
+// that is blocked inside getFirstEvent(). Previously unregistering a listener
+// whose process had already sent READY would leave the goroutine stuck forever.
+func TestEventListenerStopUnblocksWait(t *testing.T) {
+	el := &EventListener{
+		cond:       sync.NewCond(new(sync.Mutex)),
+		events:     list.New(),
+		bufferSize: 10,
+	}
+
+	done := make(chan struct{})
+	go func() {
+		el.getFirstEvent()
+		close(done)
+	}()
+
+	// Give the goroutine time to enter cond.Wait().
+	time.Sleep(20 * time.Millisecond)
+
+	el.stop()
+
+	select {
+	case <-done:
+		// success — goroutine exited promptly
+	case <-time.After(time.Second):
+		t.Error("getFirstEvent() did not return after stop()")
+	}
+}
+
+// TestEventListenerUnregisterStops verifies that UnregisterEventListener
+// causes the listener's goroutine to exit.
+func TestEventListenerUnregisterStops(t *testing.T) {
+	r1, w1 := io.Pipe()
+	r2, w2 := io.Pipe()
+
+	listener := NewEventListener("pool-unreg-test", "supervisor", r2, w1, 10)
+	eventListenerManager.registerEventListener("pool-unreg-test",
+		[]string{"REMOTE_COMMUNICATION"}, listener)
+
+	// Send READY so the goroutine moves past waitForReady into getFirstEvent.
+	w2.Write([]byte("READY\n"))
+	time.Sleep(20 * time.Millisecond)
+
+	// Unregister calls stop() internally.
+	eventListenerManager.unregisterEventListener("pool-unreg-test")
+
+	// Verify the stopped flag is set (stop() was called).
+	listener.cond.L.Lock()
+	stopped := listener.stopped
+	listener.cond.L.Unlock()
+	if !stopped {
+		t.Error("listener.stopped should be true after unregister")
+	}
+
+	w1.Close()
+	w2.Close()
+	r1.Close()
+	r2.Close()
+}
+
+// TestEventListenerManagerConcurrentAccess registers, unregisters and emits
+// from several goroutines at once, as happens when an event listener program
+// restarts while processes keep emitting events. Run it with -race: the
+// listener tables must be safe to use concurrently.
+func TestEventListenerManagerConcurrentAccess(t *testing.T) {
+	const (
+		listeners = 4
+		emitters  = 4
+		rounds    = 200
+	)
+	em := NewEventListenerManager()
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+
+	for i := 0; i < listeners; i++ {
+		name := fmt.Sprintf("pool-concurrent-%d", i)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for r := 0; r < rounds; r++ {
+				// An empty stdin makes the listener's goroutine exit at once;
+				// the buffer is large enough that no event is dropped.
+				l := NewEventListener(name, "supervisor", strings.NewReader(""), io.Discard, emitters*rounds)
+				em.registerEventListener(name, []string{"REMOTE_COMMUNICATION"}, l)
+				if got := em.unregisterEventListener(name); got != l {
+					t.Errorf("%s: unregister returned %p, want %p", name, got, l)
+					return
+				}
+			}
+		}()
+	}
+	for i := 0; i < emitters; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for r := 0; r < rounds; r++ {
+				em.EmitEvent(NewRemoteCommunicationEvent("type-1", "concurrent"))
+			}
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+
+	for i := 0; i < listeners; i++ {
+		name := fmt.Sprintf("pool-concurrent-%d", i)
+		if l := em.unregisterEventListener(name); l != nil {
+			t.Errorf("%s is still registered", name)
+		}
+	}
+}
 
 func TestEventSerial(t *testing.T) {
 	v1 := nextEventSerial()
@@ -115,6 +231,9 @@ func TestProcCommEventCapture(t *testing.T) {
 	if body != expectBody {
 		t.Error("Fail to get the process communication event")
 	}
+	// Stop the capture goroutine and drop the listener so neither outlives the test.
+	captureWriter.Close()
+	eventListenerManager.unregisterEventListener("pool-1")
 	w2.Close()
 	r2.Close()
 	r1.Close()
