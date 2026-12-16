@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 	"supervisord/config"
@@ -16,11 +17,53 @@ type Manager struct {
 	lock           sync.Mutex
 }
 
+type DefStartReadyChecker struct {
+	manager *Manager
+	depends []string
+}
+
+func NewDefStartReadyChecker(manager *Manager, depends []string) *DefStartReadyChecker {
+	return &DefStartReadyChecker{
+		manager: manager,
+		depends: depends,
+	}
+}
+
+func (d *DefStartReadyChecker) IsReadyToStart() bool {
+
+	for _, dep := range d.depends {
+
+		proc := d.manager.Find(dep)
+		if proc == nil {
+			log.WithFields(log.Fields{"program": dep}).Error("fail to find program")
+			return false
+		}
+
+		if proc.isOneShotProgram() {
+			exitCode, err := proc.getExitCode()
+			if err != nil || exitCode != 0 {
+				log.WithFields(log.Fields{"program": proc.GetName()}).Error("one-shot program is not ready")
+				return false
+			}
+			log.WithFields(log.Fields{"program": proc.GetName()}).Info("one-shot program is ready")
+
+		} else if !proc.IsRunning() {
+			log.WithFields(log.Fields{"program": proc.GetName()}).Error("program is not ready")
+			return false
+		} else {
+			log.WithFields(log.Fields{"program": proc.GetName()}).Info("program is ready")
+		}
+	}
+	return true
+}
+
 // NewManager creates new Manager object
 func NewManager() *Manager {
-	return &Manager{procs: make(map[string]*Process),
+	manager := &Manager{procs: make(map[string]*Process),
 		eventListeners: make(map[string]*Process),
 	}
+	manager.startLivenessCheckers()
+	return manager
 }
 
 // CreateProcess creates process (program or event listener) and adds to Manager object
@@ -51,7 +94,7 @@ func (pm *Manager) createProgram(supervisorID string, config *config.Entry) *Pro
 	proc, ok := pm.procs[procName]
 
 	if !ok {
-		proc = NewProcess(supervisorID, config)
+		proc = NewProcess(supervisorID, config, NewDefStartReadyChecker(pm, config.GetStringArray("depends_on", ",")))
 		pm.procs[procName] = proc
 	}
 	log.Info("create process:", procName)
@@ -64,34 +107,49 @@ func (pm *Manager) createEventListener(supervisorID string, config *config.Entry
 	evtListener, ok := pm.eventListeners[eventListenerName]
 
 	if !ok {
-		evtListener = NewProcess(supervisorID, config)
+		evtListener = NewProcess(supervisorID, config, NewDefStartReadyChecker(pm, config.GetStringArray("depends_on", ",")))
 		pm.eventListeners[eventListenerName] = evtListener
 	}
 	log.Info("create event listener:", eventListenerName)
 	return evtListener
 }
 
-// Add process to Manager object
+// Add process/eventlistener to Manager object
+//
+// Arguments:
+// name - the name of program/eventlistener
+// proc - the process to add
 func (pm *Manager) Add(name string, proc *Process) {
 	pm.lock.Lock()
 	defer pm.lock.Unlock()
-	pm.procs[name] = proc
-	log.Info("add process:", name)
+	if proc.config.IsProgram() {
+		pm.procs[name] = proc
+		log.Info("add process:", name)
+	} else if proc.config.IsEventListener() {
+		pm.eventListeners[name] = proc
+		log.Info("add event listener:", name)
+	}
 }
 
-// Remove process from Manager object
+// Remove program/eventlistener from Manager object
 //
 // Arguments:
-// name - the name of program
+// name - the name of program/eventlistener
 //
 // Return the process or nil
 func (pm *Manager) Remove(name string) *Process {
 	pm.lock.Lock()
 	defer pm.lock.Unlock()
-	proc, _ := pm.procs[name]
-	delete(pm.procs, name)
-	log.Info("remove process:", name)
-	return proc
+	if proc, ok := pm.procs[name]; ok {
+		delete(pm.procs, name)
+		log.Info("remove process:", name)
+		return proc
+	} else if eventListener, ok := pm.eventListeners[name]; ok {
+		delete(pm.eventListeners, name)
+		log.Info("remove event listener:", name)
+		return eventListener
+	}
+	return nil
 }
 
 // Find process by program name. Returns process or nil if process is not listed in Manager object
@@ -105,30 +163,39 @@ func (pm *Manager) Find(name string) *Process {
 	return nil
 }
 
+// FindEventListener finds an event listener by name
+//
+// Arguments:
+// name - the name of event listener
+func (pm *Manager) FindEventListener(name string) *Process {
+	pm.lock.Lock()
+	defer pm.lock.Unlock()
+	return pm.eventListeners[name]
+}
+
 // FindMatch lookup program with one of following format:
 // - group:program
 // - group:*
 // - program
 func (pm *Manager) FindMatch(name string) []*Process {
 	result := make([]*Process, 0)
-	if pos := strings.Index(name, ":"); pos != -1 {
-		groupName := name[0:pos]
-		programName := name[pos+1:]
-		pm.ForEachProcess(func(p *Process) {
-			if p.GetGroup() == groupName {
-				if programName == "*" || programName == p.GetName() {
-					result = append(result, p)
-				}
-			}
-		})
-	} else {
-		pm.lock.Lock()
-		defer pm.lock.Unlock()
-		proc, ok := pm.procs[name]
-		if ok {
-			result = append(result, proc)
-		}
+	groupName := ""
+	programName := name
+	before, after, ok := strings.Cut(name, ":")
+
+	if ok {
+		groupName = before
+		programName = after
 	}
+
+	pm.ForEachProcess(func(p *Process) {
+		if groupName == "" || p.GetGroup() == groupName {
+			if programName == "*" || programName == p.GetName() {
+				result = append(result, p)
+			}
+		}
+	})
+
 	if len(result) <= 0 {
 		log.Info("fail to find process:", name)
 	}
@@ -144,10 +211,13 @@ func (pm *Manager) Clear() {
 
 // ForEachProcess process each process in sync mode
 func (pm *Manager) ForEachProcess(procFunc func(p *Process)) {
-	pm.lock.Lock()
-	defer pm.lock.Unlock()
+	var procs []*Process = make([]*Process, 0)
+	{
+		pm.lock.Lock()
+		defer pm.lock.Unlock()
 
-	procs := pm.getAllProcess()
+		procs = pm.getAllProcess()
+	}
 	for _, proc := range procs {
 		procFunc(proc)
 	}
@@ -159,10 +229,13 @@ func (pm *Manager) ForEachProcess(procFunc func(p *Process)) {
 // - done, signal the process is completed
 // Returns: number of total processes
 func (pm *Manager) AsyncForEachProcess(procFunc func(p *Process), done chan *Process) int {
-	pm.lock.Lock()
-	defer pm.lock.Unlock()
+	var procs []*Process = make([]*Process, 0)
+	{
+		pm.lock.Lock()
+		defer pm.lock.Unlock()
 
-	procs := pm.getAllProcess()
+		procs = pm.getAllProcess()
+	}
 
 	for _, proc := range procs {
 		go forOneProcess(proc, procFunc, done)
@@ -198,6 +271,59 @@ func (pm *Manager) StopAllProcesses() {
 	})
 
 	wg.Wait()
+}
+
+func (pm *Manager) IsAllProcessesStopped() bool {
+	var procs []*Process = make([]*Process, 0)
+	{
+		pm.lock.Lock()
+		defer pm.lock.Unlock()
+
+		procs = pm.getAllProcess()
+	}
+
+	if len(procs) == 0 {
+		return true
+	}
+	for _, proc := range procs {
+		if proc.IsRunning() {
+			return false
+		}
+	}
+	return true
+}
+
+// AllProgramsReachMaxRetries checks if all programs have reached their maximum retry limit
+func (pm *Manager) AllProgramsReachMaxRetries() bool {
+	var procs []*Process = make([]*Process, 0)
+	{
+		pm.lock.Lock()
+		defer pm.lock.Unlock()
+
+		procs = pm.getAllProcess()
+	}
+
+	if len(procs) == 0 {
+		return true
+	}
+
+	for _, proc := range procs {
+		if !proc.ReachMaxRetries() {
+			return false
+		}
+	}
+	return true
+}
+
+func (pm *Manager) startLivenessCheckers() {
+	go func() {
+		for {
+			pm.ForEachProcess(func(proc *Process) {
+				proc.DoLivenessCheck()
+			})
+			time.Sleep(2 * time.Second)
+		}
+	}()
 }
 
 func sortProcess(procs []*Process) []*Process {
