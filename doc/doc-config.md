@@ -1,5 +1,43 @@
 # `supervisord` Configuration Guidelines
 
+
+Download a prebuilt binary from the [GitHub Releases page](https://github.com/LabNow-ai/supervisord/releases), or build it on Linux with Go 1.22 or newer:
+
+```shell
+go mod tidy
+GOOS=linux go build -tags release -a -ldflags "-linkmode external -extldflags -static" -o supervisord
+```
+
+Optionally, use [UPX](https://upx.github.io/) to reduce the executable size.
+
+## Starting supervisord
+
+Create a configuration file and start supervisord:
+
+```shell
+cat > supervisor.conf <<'EOF'
+[program:test]
+command=/your/program args
+EOF
+
+./supervisord -c supervisor.conf
+```
+
+The configuration file is autodetected in the following order:
+
+1. `$CWD/supervisord.conf`
+2. `$CWD/etc/supervisord.conf`
+3. `/etc/supervisord.conf`
+4. `/etc/supervisor/supervisord.conf` (since Supervisor 3.3.0)
+5. `../etc/supervisord.conf`, relative to the executable
+6. `../supervisord.conf`, relative to the executable
+
+Show the installed binary version with:
+
+```shell
+./supervisord version
+```
+
 ## Supervisord daemon settings
 
 Following parameters configured in "supervisord" section:
@@ -12,6 +50,61 @@ Following parameters configured in "supervisord" section:
 - **minfds**. Reserve at least this amount of file descriptors on supervisord startup. (Rlimit nofiles).
 - **minprocs**. Reserve at least this amount of processes resource on supervisord startup. (Rlimit noproc).
 - **identifier**. Identifier of this supervisord instance. Required if there is more than one supervisord run on one machine in same namespace.
+
+## HTTP server and daemon mode
+
+The HTTP server can use a Unix domain socket or TCP. Basic authentication is optional.
+
+- Configure a Unix domain socket in `[unix_http_server]`.
+- Configure TCP in `[inet_http_server]`.
+- If neither HTTP server section is configured, no HTTP server is started.
+
+Example TCP configuration:
+
+```ini
+[inet_http_server]
+port=127.0.0.1:9001
+username=test1
+password=thepassword
+
+[supervisorctl]
+serverurl=http://127.0.0.1:9001
+```
+
+Start supervisord as a daemon with:
+
+```shell
+./supervisord -c supervisor.conf -d
+```
+
+The `supervisord ctl` commands require an enabled HTTP server in `[inet_http_server]` and a correctly configured `serverurl`. Unix domain sockets are not currently supported for this purpose.
+
+The server URL is detected in the following order:
+
+- Use `-s` or `--serverurl` if supplied.
+- Use `serverurl` from `[supervisorctl]` if `-c` is supplied.
+- Search the autodetected configuration file for `[supervisorctl]` and use its `serverurl`.
+- Fall back to `http://localhost:9001`.
+
+Available `ctl` commands include:
+
+```shell
+supervisord ctl status
+supervisord ctl status program-1 program-2...
+supervisord ctl status group:*
+supervisord ctl stop program-1 program-2...
+supervisord ctl stop group:*
+supervisord ctl stop all
+supervisord ctl start program-1 program-2...
+supervisord ctl start group:*
+supervisord ctl start all
+supervisord ctl shutdown
+supervisord ctl reload
+supervisord ctl signal <signal_name> <process_name> <process_name> ...
+supervisord ctl signal all
+supervisord ctl pid <process_name>
+supervisord ctl fg <process_name>
+```
 
 ## Supervised program settings
 
@@ -61,6 +154,117 @@ depends_on = B, C
 [program:C]
 ...
 ```
+
+## Scheduled programs (cron)
+
+Add `cron` to a `[program:*]` section to start that program on a schedule. Cron programs run in the local time zone of the supervisord process.
+
+```ini
+[program:backup]
+command=/app/backup.sh
+cron=0 2 * * *
+cron_timeout=600
+autostart=false
+directory=/app
+```
+
+### Schedule syntax
+
+Both standard five-field expressions and six-field expressions with leading seconds are supported:
+
+```text
+5 fields: minute hour day-of-month month day-of-week
+6 fields: second minute hour day-of-month month day-of-week
+```
+
+Examples:
+
+- `0 2 * * *`: every day at 02:00.
+- `*/5 * * * *`: every five minutes.
+- `0 */5 * * * *`: every five minutes on the second 0 (six-field form).
+- `@daily`: once a day.
+- `@hourly`: once an hour.
+- `@every 10m`: every 10 minutes.
+
+`@yearly`, `@monthly`, `@weekly`, `@daily`, `@hourly`, and `@every <duration>` descriptors are supported.
+
+### Cron program behavior
+
+- **`cron`** is the schedule expression. An invalid schedule prevents that program from being registered.
+- **`cron_timeout`** is a maximum run duration in seconds, counted from the trigger. `0` means unlimited. Expiration stops the current run.
+- **`autostart`** defaults to the normal program default. Set it to `false` if scheduled runs should not also start once when supervisord starts.
+- **`startsecs`** defaults to `0` for cron programs, so a short successful run is not treated as a start failure.
+- **`autorestart`** defaults to `false` for cron programs. Failed runs wait for the next scheduled trigger unless `autorestart=true` or another explicit value is configured.
+- A new trigger is skipped when the previous run is still starting or running.
+- `stop`, `stopall`, or shutdown ends the current run, but only the shutdown stops schedule registration. Stopping a program alone does not cancel its future schedule.
+- Restarting with `oneshot=true` is allowed for scheduled runs; a finished oneshot run can execute again on later triggers.
+- Missed runs are not replayed when supervisord is stopped or unavailable. The next scheduled activation is calculated after the scheduler starts again.
+
+### Cron REST API
+
+The cron API is available below the HTTP server only. It supports:
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| `GET` | `/cron/list` | List cron programs and their schedule, state, exit status, next run, and last trigger. |
+| `POST` | `/cron/{name}/run` | Trigger a run immediately. |
+| `PUT` | `/cron/{name}` | Create or update an API-managed cron job. |
+| `DELETE` | `/cron/{name}` | Delete an API-managed cron job. |
+
+`POST /cron/{name}/run` returns `202` when started and `409` if the previous run is still active.
+
+#### Enabling API job management
+
+To enable create/update/delete operations, configure both HTTP basic authentication and a cron job directory:
+
+```ini
+[supervisord]
+cron_conf_dir=%(here)s/cron.d
+
+[inet_http_server]
+port=127.0.0.1:9001
+username=admin
+password=secret
+
+[include]
+files=cron.d/*.conf
+```
+
+`cron_conf_dir` may be absolute or relative to the main configuration file. It must contain or create files matched by `[include]`; otherwise API writes are rolled back and rejected.
+
+Without an HTTP username/password, API job management is forbidden. `GET` and manual `POST` may still be available under the HTTP server's authentication, depending on the server configuration.
+
+#### Create or update a job
+
+```bash
+curl -u admin:secret -X PUT http://127.0.0.1:9001/cron/cleanup \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "schedule": "0 3 * * *",
+    "command": "/app/cleanup.sh",
+    "directory": "/app",
+    "timeout": 300
+  }'
+```
+
+The JSON fields are:
+
+- `schedule` (required): cron expression or descriptor.
+- `command` (required): supervisord program command.
+- `directory` (optional): working directory.
+- `timeout` (optional): seconds; `0` means unlimited.
+
+Job names contain at most 64 characters, start with an ASCII letter or digit, and may contain only ASCII letters, digits, `_`, or `-` (matching `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`). API-created files are named `cron-<name>.conf` in `cron_conf_dir` and contain a `[program:<name>]` section with `autostart=false`, `autorestart=false`, `startsecs=0`, and `cron_timeout=<timeout>`.
+
+API validation rejects missing or invalid schedules and commands, negative or control-character-containing values, interpolation expressions containing `%(...)`, and names that conflict with an existing non-API program. Creating or updating a job replaces only the matching API-managed program; other programs remain unchanged.
+
+Delete a job:
+
+```bash
+curl -u admin:secret -X DELETE http://127.0.0.1:9001/cron/cleanup
+```
+
+DELETE removes both the cron configuration file and the running program registration. It does not delete a program defined outside `cron_conf_dir`.
 
 ## Set default parameters for all supervised programs
 
