@@ -29,7 +29,7 @@ RUN set -eux && pwd && ls -alh \
 
 ARG BASE_IMG="atom"
 FROM ${BASE_IMG}
-LABEL maintainer="haobibo@gmail.com"
+LABEL maintainer="postmaster@labnow.ai"
 COPY --from=builder /opt/supervisord /opt/supervisord
 WORKDIR /opt/supervisord/
 EXPOSE 9001

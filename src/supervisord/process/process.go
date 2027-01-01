@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/ochinchina/filechangemonitor"
-	"github.com/robfig/cron/v3"
 	log "github.com/sirupsen/logrus"
 	"supervisord/config"
 	"supervisord/events"
@@ -83,13 +82,6 @@ func NewAtomicState(state State) *AtomicState {
 	atomicState := AtomicState{v: atomic.Int32{}}
 	atomicState.Store(state)
 	return &atomicState
-}
-
-var scheduler *cron.Cron = nil
-
-func init() {
-	scheduler = cron.New(cron.WithSeconds())
-	scheduler.Start()
 }
 
 // String convert State to human-readable string
@@ -253,6 +245,12 @@ type Process struct {
 	StderrLog         logger.Logger
 	livenessChecker   *LivenessChecker
 	startReadyChecker StartReadyChecker
+
+	// scheduling state, see cron_job.go
+	scheduleLock sync.Mutex
+	retired      atomic.Bool
+	runID        atomic.Int64
+	lastTrigger  atomic.Int64
 }
 
 // NewProcess creates new Process object
@@ -273,27 +271,11 @@ func NewProcess(supervisorID string, config *config.Entry, startReadyChecker Sta
 	proc.config = config
 	proc.cmd = nil
 	proc.livenessChecker = NewLivenessChecker(proc.GetName(), config)
-	proc.addToCron()
 	return proc
 }
 
 func (p *Process) GetConfig() *config.Entry {
 	return p.config
-}
-
-// add this process to crontab
-func (p *Process) addToCron() {
-	s := p.config.GetString("cron", "")
-
-	if s != "" {
-		log.WithFields(log.Fields{"program": p.GetName()}).Info("try to create cron program with cron expression:", s)
-		scheduler.AddFunc(s, func() {
-			log.WithFields(log.Fields{"program": p.GetName()}).Info("start cron program")
-			if !p.IsRunning() {
-				p.Start(false)
-			}
-		})
-	}
 }
 
 func (p *Process) DoLivenessCheck() {
@@ -337,12 +319,18 @@ func (p *Process) waitForStart() {
 //
 //	wait - true, wait the program started or failed
 func (p *Process) Start(wait bool) {
+	p.start(wait, false)
+}
 
-	if p.isOneShotProgram() {
+// start launches the program. force skips the "oneshot" restriction (scheduled runs).
+// It returns the ID of the new run, or false if nothing was started.
+func (p *Process) start(wait, force bool) (int64, bool) {
+
+	if !force && p.isOneShotProgram() {
 		_, err := p.getExitCode()
 		if err == nil {
 			log.WithFields(log.Fields{"program": p.GetName()}).Info("can't restart one-shot program")
-			return
+			return 0, false
 		}
 	}
 	log.WithFields(log.Fields{"program": p.GetName()}).Info("try to start program")
@@ -350,11 +338,12 @@ func (p *Process) Start(wait bool) {
 	if p.inStart {
 		log.WithFields(log.Fields{"program": p.GetName()}).Info("Don't start program again, program is already started")
 		p.lock.Unlock()
-		return
+		return 0, false
 	}
 
 	p.inStart = true
 	p.stopByUser.Store(false)
+	runID := p.runID.Add(1)
 	p.lock.Unlock()
 
 	var runCond *sync.Cond
@@ -374,6 +363,11 @@ func (p *Process) Start(wait bool) {
 					runCond.L.Unlock()
 				}
 			})
+			// a finished cron run that won't be restarted must not stay "in start"
+			// during the throttle pause below, or the next ticks would be skipped
+			if p.isCronProgram() && !p.isAutoRestart() {
+				break
+			}
 			// avoid print too many logs if fail to start program too quickly
 			if time.Now().Unix()-p.startTime.Unix() < 2 {
 				time.Sleep(5 * time.Second)
@@ -396,6 +390,7 @@ func (p *Process) Start(wait bool) {
 		runCond.Wait()
 		runCond.L.Unlock()
 	}
+	return runID, true
 }
 
 // GetName returns name of program or event listener
@@ -515,7 +510,12 @@ func (p *Process) GetStderrLogfile() string {
 }
 
 func (p *Process) getStartSeconds() int64 {
-	return int64(p.config.GetInt("startsecs", 1))
+	// a cron job may finish in well under a second, which is not a start failure
+	defValue := 1
+	if p.isCronProgram() {
+		defValue = 0
+	}
+	return int64(p.config.GetInt("startsecs", defValue))
 }
 
 func (p *Process) getRestartPause() int {
@@ -607,7 +607,12 @@ func (p *Process) SendProcessStdin(chars string) error {
 
 // check if the process should be
 func (p *Process) isAutoRestart() bool {
-	autoRestart := p.config.GetString("autorestart", "unexpected")
+	// a failed cron run waits for its next tick unless autorestart is set explicitly
+	defValue := "unexpected"
+	if p.isCronProgram() {
+		defValue = "false"
+	}
+	autoRestart := p.config.GetString("autorestart", defValue)
 
 	switch autoRestart {
 	case "false":
@@ -931,6 +936,9 @@ func (p *Process) run(finishCb func()) {
 		// logger.CompositeLogger is not `os.File`, so `cmd.Wait()` will wait for the logger to close
 		// if parent process passes its FD to child process, the logger will not close even when parent process exits
 		// we need to make sure the logger is closed when the process stops running
+		// close the loggers of this run only: a later run (e.g. the next cron tick)
+		// replaces p.StdoutLog and p.StderrLog while this goroutine may still sleep
+		stdoutLog, stderrLog := p.StdoutLog, p.StderrLog
 		go func() {
 			// the sleep time must be less than `stopwaitsecs`, here I set half of `stopwaitsecs`
 			// otherwise the logger will not be closed before SIGKILL is sent
@@ -941,11 +949,11 @@ func (p *Process) run(finishCb func()) {
 				}
 				time.Sleep(halfWaitMills)
 			}
-			if p.StdoutLog != nil {
-				p.StdoutLog.Close()
+			if stdoutLog != nil {
+				stdoutLog.Close()
 			}
-			if p.StderrLog != nil {
-				p.StderrLog.Close()
+			if stderrLog != nil {
+				stderrLog.Close()
 			}
 		}()
 
