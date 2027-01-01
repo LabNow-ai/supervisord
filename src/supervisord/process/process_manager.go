@@ -15,6 +15,7 @@ type Manager struct {
 	procs          map[string]*Process
 	eventListeners map[string]*Process
 	lock           sync.Mutex
+	cron           *cronManager
 }
 
 type DefStartReadyChecker struct {
@@ -61,6 +62,7 @@ func (d *DefStartReadyChecker) IsReadyToStart() bool {
 func NewManager() *Manager {
 	manager := &Manager{procs: make(map[string]*Process),
 		eventListeners: make(map[string]*Process),
+		cron:           newCronManager(),
 	}
 	manager.startLivenessCheckers()
 	return manager
@@ -96,9 +98,29 @@ func (pm *Manager) createProgram(supervisorID string, config *config.Entry) *Pro
 	if !ok {
 		proc = NewProcess(supervisorID, config, NewDefStartReadyChecker(pm, config.GetStringArray("depends_on", ",")))
 		pm.procs[procName] = proc
+		pm.scheduleLocked(procName, proc)
 	}
 	log.Info("create process:", procName)
 	return proc
+}
+
+// scheduleLocked registers (or unregisters) the cron schedule of a program
+func (pm *Manager) scheduleLocked(name string, proc *Process) {
+	spec := proc.CronSchedule()
+	if spec == "" {
+		pm.cron.remove(name)
+		return
+	}
+	if err := pm.cron.set(name, spec, func() { proc.RunScheduled() }); err != nil {
+		log.WithFields(log.Fields{"program": name}).Error("program is not scheduled: ", err)
+		return
+	}
+	log.WithFields(log.Fields{"program": name, "cron": spec}).Info("program scheduled")
+}
+
+// NextRun returns the next scheduled activation of a program
+func (pm *Manager) NextRun(name string) (time.Time, bool) {
+	return pm.cron.next(name)
 }
 
 func (pm *Manager) createEventListener(supervisorID string, config *config.Entry) *Process {
@@ -124,6 +146,7 @@ func (pm *Manager) Add(name string, proc *Process) {
 	defer pm.lock.Unlock()
 	if proc.config.IsProgram() {
 		pm.procs[name] = proc
+		pm.scheduleLocked(name, proc)
 		log.Info("add process:", name)
 	} else if proc.config.IsEventListener() {
 		pm.eventListeners[name] = proc
@@ -139,17 +162,23 @@ func (pm *Manager) Add(name string, proc *Process) {
 // Return the process or nil
 func (pm *Manager) Remove(name string) *Process {
 	pm.lock.Lock()
-	defer pm.lock.Unlock()
-	if proc, ok := pm.procs[name]; ok {
+	proc, isProgram := pm.procs[name]
+	if isProgram {
 		delete(pm.procs, name)
+		pm.cron.remove(name)
 		log.Info("remove process:", name)
-		return proc
 	} else if eventListener, ok := pm.eventListeners[name]; ok {
 		delete(pm.eventListeners, name)
 		log.Info("remove event listener:", name)
-		return eventListener
+		proc = eventListener
 	}
-	return nil
+	pm.lock.Unlock()
+
+	// outside pm.lock: retire waits for an in-flight scheduled start
+	if isProgram {
+		proc.retire()
+	}
+	return proc
 }
 
 // Find process by program name. Returns process or nil if process is not listed in Manager object
@@ -206,6 +235,9 @@ func (pm *Manager) FindMatch(name string) []*Process {
 func (pm *Manager) Clear() {
 	pm.lock.Lock()
 	defer pm.lock.Unlock()
+	for name := range pm.procs {
+		pm.cron.remove(name)
+	}
 	pm.procs = make(map[string]*Process)
 }
 
@@ -257,7 +289,11 @@ func (pm *Manager) getAllProcess() []*Process {
 }
 
 // StopAllProcesses stop all the processes listed in Manager object
+// It is the shutdown path, so the cron scheduler is stopped first for good.
 func (pm *Manager) StopAllProcesses() {
+	pm.cron.stop()
+	pm.ForEachProcess(func(proc *Process) { proc.retire() })
+
 	var wg sync.WaitGroup
 
 	pm.ForEachProcess(func(proc *Process) {

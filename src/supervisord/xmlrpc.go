@@ -211,6 +211,9 @@ func (p *XMLRPC) startHTTPServer(user string, password string, protocol string, 
 	webguiHandler := NewSupervisorWebgui(s).CreateHandler()
 	mux.Handle("/", newHTTPBasicAuth(user, password, webguiHandler))
 
+	cronHandler := NewCronAPI(s, user != "" && password != "").CreateHandler()
+	mux.Handle("/cron/", newHTTPBasicAuth(user, password, cronHandler))
+
 	// conf 文件
 	confHandler := NewConfApi(s).CreateHandler()
 	mux.Handle("/conf/", newHTTPBasicAuth(user, password, confHandler))

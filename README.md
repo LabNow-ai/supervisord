@@ -118,3 +118,46 @@ If neither `inet_http_server` nor `unix_http_server` is configured in the config
 ## Config File Guideline
 
 Please refer to [detailed documentations](./doc/doc-config.md).
+
+## Scheduled programs (cron)
+
+Add `cron` to a program to start it on a schedule. 5 fields, 6 fields (leading seconds) and
+descriptors such as `@daily` or `@every 10m` are accepted, in the local time zone of supervisord.
+
+```ini
+[program:backup]
+command=/app/backup.sh
+cron=0 2 * * *
+cron_timeout=600   ; seconds, optional, 0 = unlimited
+autostart=false    ; otherwise it also runs once when supervisord starts
+```
+
+- A trigger is skipped while the previous run is still active.
+- `startsecs` defaults to `0` and `autorestart` to `false` for cron programs.
+- `stop` ends the current run only, the schedule stays active.
+- Runs missed while supervisord is down are not replayed.
+
+### REST API
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/cron/list` | schedules, state, next run, last trigger |
+| POST | `/cron/{name}/run` | run now |
+| PUT | `/cron/{name}` | create or update a job |
+| DELETE | `/cron/{name}` | delete a job created by this API |
+
+`PUT` and `DELETE` run arbitrary commands, so they require `username`/`password` on the HTTP
+server (inet or unix socket) and an existing job directory covered by `[include]`:
+
+```ini
+[supervisord]
+cron_conf_dir=%(here)s/cron.d
+
+[include]
+files=cron.d/*.conf
+```
+
+```bash
+curl -u user:pass -X PUT http://127.0.0.1:9001/cron/cleanup \
+  -d '{"schedule":"0 3 * * *","command":"/app/cleanup.sh","timeout":300}'
+```
