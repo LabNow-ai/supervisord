@@ -16,7 +16,7 @@ The Go module (`module supervisord`) is `src/supervisord/`, not the repo root.
 | `logfs.go` | Restricted file server for `/log/<program>/` |
 | `ctl.go`, `xmlrpcclient/` | `supervisord ctl ...` |
 | `config/` | INI loading, `Config`, `Entry`, `%(...)s` expressions |
-| `process/` | `Process` lifecycle, `Manager`, cron (`cron_manager.go`, `cron_job.go`) |
+| `process/` | `Process` lifecycle, `Manager`, cron (`cron_manager.go`, `cron_job.go`, `cron_history.go`) |
 | `logger/`, `events/`, `signals/`, `faults/`, `types/` | Support packages |
 
 Elsewhere: `src/webgui/` (real web UI), `src/etc/` (sample config), `src/pidproxy/`, `src/supervisord.Dockerfile`, `src/.goreleaser.yml`, `.github/workflows/ci.yml`, `tool.sh` (image helpers).
@@ -69,15 +69,19 @@ CGO_ENABLED=0 go build -tags release,nethttpomithttp2 -trimpath -ldflags "-s -w"
 - Neither reload nor a file-change monitor may trigger an idle cron job.
 - Scheduling goes through `Process.RunScheduled()`, not `Start()`.
 - Updating a job must not interrupt a run in progress.
+- `ctl update` restarts groups through `RestartProcessGroupServices`, which skips cron programs.
+- Restart with `Process.Restart()`: `Stop()` followed by `Start()` can be ignored while the old run ends.
+- A run succeeds on exit code 0 unless `exitcodes` is set. History (20 runs) is in memory only.
 
 **Cron API**
-- `GET /cron/list`, `POST /cron/{name}/run`, `PUT|DELETE /cron/{name}`.
+- `GET /cron/list`, `GET /cron/{name}/history`, `POST /cron/{name}/run`, `PUT|DELETE /cron/{name}`.
 - `PUT`/`DELETE` execute arbitrary commands: require HTTP username+password and `[supervisord] cron_conf_dir`, which `[include] files` must cover.
 - Jobs are stored as `cron-<name>.conf`, written atomically. Temp file names must not contain `.conf` (include patterns are unanchored). Keep input validation against INI injection.
 
 **HTTP security**
 - Wrap every new route in `newHTTPBasicAuth`. Auth is disabled when user or password is empty.
 - `/log/<program>/` must expose only that program's log files, never devices or sibling files.
+- A slow `/logtail/` client must never block program output (`ChanLogger` drops instead).
 
 ## Testing notes
 
@@ -102,11 +106,12 @@ The embedded directory is only a placeholder; the real UI is `src/webgui/`. The 
 
 ## Known issues
 
-- `ctl update` stops and starts every process of a changed group by name (`ctl.go`, `UpdateCommand`), so editing a cron program runs it immediately. This violates the invariant above.
-- `-d` does not detach: the server is initialized before forking.
-- `/metrics`, `/log` and `/confFile` are served without auth (the last two are static pages).
-- `/logtail/` is marked deprecated (buggy) in `xmlrpc.go`.
-- No run history or failure alerting for cron jobs.
+- `ctl update` does not notice setting changes of a program inside a `[group:x]` section
+  (`Config.Sub` compares group sections and standalone programs only).
+- The server starts with an empty configuration when the `-c` file does not exist.
+- `/logtail/` returns 400 for programs whose output is captured (`stdout_capture_maxbytes`),
+  and drops output for slow clients.
+- Cron run history is not persisted.
 
 ## Conventions
 

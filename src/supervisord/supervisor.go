@@ -893,6 +893,31 @@ func (s *Supervisor) AddProcessGroup(r *http.Request, args *struct{ Name string 
 	return fmt.Errorf("no such group %s", args.Name)
 }
 
+// RestartProcessGroupServices restarts the processes of a group after "ctl update".
+// Cron programs are left to their schedule: neither started nor interrupted.
+func (s *Supervisor) RestartProcessGroupServices(r *http.Request, args *struct{ Name string }, reply *struct{ Success bool }) error {
+	var services []*process.Process
+	s.procMgr.ForEachProcess(func(proc *process.Process) {
+		if proc.GetGroup() == args.Name && proc.CronSchedule() == "" {
+			services = append(services, proc)
+		}
+	})
+
+	var failed []string
+	// outside ForEachProcess: starting and stopping can take long
+	for _, proc := range services {
+		proc.Restart()
+		if !proc.IsRunning() {
+			failed = append(failed, proc.GetName())
+		}
+	}
+	if len(failed) > 0 {
+		return faults.NewFault(faults.Failed, fmt.Sprintf("fail to start %s", strings.Join(failed, ", ")))
+	}
+	reply.Success = true
+	return nil
+}
+
 // RemoveProcessGroup removes a process group from the supervisor
 func (s *Supervisor) RemoveProcessGroup(r *http.Request, args *struct{ Name string }, reply *struct{ Success bool }) error {
 	s.lock.Lock()

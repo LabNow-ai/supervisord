@@ -103,14 +103,17 @@ func loadEnvFile() {
 	}
 }
 
-// find the supervisord.conf in following order:
+// find the supervisord.conf in following order (relative paths are resolved from
+// the current working directory):
 //
-// 1. $CWD/supervisord.conf
-// 2. $CWD/etc/supervisord.conf
+// 0. the file given with -c, if it exists
+// 1. ./supervisord.ini
+// 2. ./etc/supervisord.conf
 // 3. /etc/supervisord.conf
-// 4. /etc/supervisor/supervisord.conf (since Supervisor 3.3.0)
-// 5. ../etc/supervisord.conf (Relative to the executable)
-// 6. ../supervisord.conf (Relative to the executable)
+// 4. /etc/supervisor/supervisord.conf
+// 5. ../etc/supervisord.conf
+// 6. ../supervisord.conf
+// 7. ./supervisord.conf
 func findSupervisordConf() (string, error) {
 	possibleSupervisordConf := []string{options.Configuration,
 		"./supervisord.ini",

@@ -251,6 +251,10 @@ type Process struct {
 	retired      atomic.Bool
 	runID        atomic.Int64
 	lastTrigger  atomic.Int64
+	timedOutRun  atomic.Int64
+
+	historyLock sync.Mutex
+	history     []CronRun // oldest first
 }
 
 // NewProcess creates new Process object
@@ -319,12 +323,13 @@ func (p *Process) waitForStart() {
 //
 //	wait - true, wait the program started or failed
 func (p *Process) Start(wait bool) {
-	p.start(wait, false)
+	p.start(wait, false, nil)
 }
 
 // start launches the program. force skips the "oneshot" restriction (scheduled runs).
-// It returns the ID of the new run, or false if nothing was started.
-func (p *Process) start(wait, force bool) (int64, bool) {
+// It returns the ID of the new run, or false if nothing was started. onDone, if
+// set, is called once the run is over and before another one can begin.
+func (p *Process) start(wait, force bool, onDone func(runID int64)) (int64, bool) {
 
 	if !force && p.isOneShotProgram() {
 		_, err := p.getExitCode()
@@ -381,6 +386,9 @@ func (p *Process) start(wait, force bool) (int64, bool) {
 				break
 			}
 		}
+		if onDone != nil {
+			onDone(runID)
+		}
 		p.lock.Lock()
 		p.inStart = false
 		p.lock.Unlock()
@@ -391,6 +399,16 @@ func (p *Process) start(wait, force bool) (int64, bool) {
 		runCond.L.Unlock()
 	}
 	return runID, true
+}
+
+// LogStream returns the current stdout or stderr logger, nil before the first start
+func (p *Process) LogStream(logType string) logger.Logger {
+	p.lock.RLock()
+	defer p.lock.RUnlock()
+	if logType == "stderr" {
+		return p.StderrLog
+	}
+	return p.StdoutLog
 }
 
 // GetName returns name of program or event listener

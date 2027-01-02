@@ -216,7 +216,7 @@ func (p *XMLRPC) startHTTPServer(user string, password string, protocol string, 
 	// conf 文件
 	confHandler := NewConfApi(s).CreateHandler()
 	mux.Handle("/conf/", newHTTPBasicAuth(user, password, confHandler))
-	mux.HandleFunc("/confFile", func(writer http.ResponseWriter, request *http.Request) {
+	confFileHandler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		b, err := readFile("webgui/conf.html")
 		if err != nil {
 			writer.WriteHeader(http.StatusNotFound)
@@ -226,11 +226,12 @@ func (p *XMLRPC) startHTTPServer(user string, password string, protocol string, 
 		writer.WriteHeader(http.StatusOK)
 		writer.Write(b)
 	})
+	mux.Handle("/confFile", newHTTPBasicAuth(user, password, confFileHandler))
 
 	// 读log.html文件
-	mux.HandleFunc("/log", readLogHtml)
+	mux.Handle("/log", newHTTPBasicAuth(user, password, http.HandlerFunc(readLogHtml)))
 
-	mux.Handle("/metrics", promhttp.Handler())
+	mux.Handle("/metrics", newHTTPBasicAuth(user, password, promhttp.Handler()))
 
 	// 注册日志路由,可以查看日志目录
 	entryList := s.activeConfig.GetPrograms()
@@ -331,6 +332,7 @@ func (p *XMLRPC) createRPCServer(s *Supervisor) *rpc.Server {
 	xmlrpcCodec.RegisterAlias("supervisor.reloadConfig", "Supervisor.ReloadConfig")
 	xmlrpcCodec.RegisterAlias("supervisor.addProcessGroup", "Supervisor.AddProcessGroup")
 	xmlrpcCodec.RegisterAlias("supervisor.removeProcessGroup", "Supervisor.RemoveProcessGroup")
+	xmlrpcCodec.RegisterAlias("supervisor.restartProcessGroupServices", "Supervisor.RestartProcessGroupServices")
 	xmlrpcCodec.RegisterAlias("supervisor.readProcessStdoutLog", "Supervisor.ReadProcessStdoutLog")
 	xmlrpcCodec.RegisterAlias("supervisor.readProcessStderrLog", "Supervisor.ReadProcessStderrLog")
 	xmlrpcCodec.RegisterAlias("supervisor.tailProcessStdoutLog", "Supervisor.TailProcessStdoutLog")

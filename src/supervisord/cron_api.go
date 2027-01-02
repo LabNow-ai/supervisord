@@ -40,19 +40,35 @@ func (ca *CronAPI) CreateHandler() http.Handler {
 	router := mux.NewRouter()
 	router.HandleFunc("/cron/list", ca.list).Methods("GET")
 	router.HandleFunc("/cron/{name}/run", ca.run).Methods("POST")
+	router.HandleFunc("/cron/{name}/history", ca.history).Methods("GET")
 	router.HandleFunc("/cron/{name}", ca.put).Methods("PUT")
 	router.HandleFunc("/cron/{name}", ca.delete).Methods("DELETE")
 	return router
 }
 
 type cronJobInfo struct {
-	Name        string     `json:"name"`
-	Group       string     `json:"group"`
-	Schedule    string     `json:"schedule"`
-	State       string     `json:"state"`
-	ExitStatus  int        `json:"exit_status"`
-	NextRun     *time.Time `json:"next_run,omitempty"`
-	LastTrigger *time.Time `json:"last_trigger,omitempty"`
+	Name        string           `json:"name"`
+	Group       string           `json:"group"`
+	Schedule    string           `json:"schedule"`
+	State       string           `json:"state"`
+	ExitStatus  int              `json:"exit_status"`
+	NextRun     *time.Time       `json:"next_run,omitempty"`
+	LastTrigger *time.Time       `json:"last_trigger,omitempty"`
+	LastRun     *process.CronRun `json:"last_run,omitempty"`
+}
+
+func (ca *CronAPI) history(w http.ResponseWriter, r *http.Request) {
+	name := mux.Vars(r)["name"]
+	p := ca.supervisor.procMgr.Find(name)
+	if p == nil || p.CronSchedule() == "" {
+		writeError(w, http.StatusNotFound, fmt.Errorf("no cron program %q", name))
+		return
+	}
+	runs := p.History()
+	if runs == nil {
+		runs = []process.CronRun{}
+	}
+	writeJSON(w, http.StatusOK, runs)
 }
 
 type cronJobSpec struct {
@@ -93,6 +109,9 @@ func (ca *CronAPI) list(w http.ResponseWriter, _ *http.Request) {
 		if last, ok := p.LastTrigger(); ok {
 			job.LastTrigger = &last
 		}
+		if runs := p.History(); len(runs) > 0 {
+			job.LastRun = &runs[0]
+		}
 		jobs = append(jobs, job)
 	})
 	writeJSON(w, http.StatusOK, jobs)
@@ -105,7 +124,7 @@ func (ca *CronAPI) run(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, fmt.Errorf("no cron program %q", name))
 		return
 	}
-	if !p.RunScheduled() {
+	if !p.RunManual() {
 		writeError(w, http.StatusConflict, fmt.Errorf("program %q is still running", name))
 		return
 	}

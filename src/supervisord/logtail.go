@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"net/http"
 	"supervisord/logger"
 
@@ -45,46 +44,47 @@ func (lt *Logtail) getLog(logType string, w http.ResponseWriter, req *http.Reque
 		return
 	}
 
-	var ok bool = false
-	var compositeLogger *logger.CompositeLogger = nil
-	if logType == "stdout" {
-		compositeLogger, ok = proc.StdoutLog.(*logger.CompositeLogger)
-	} else {
-		compositeLogger, ok = proc.StderrLog.(*logger.CompositeLogger)
-	}
-
-	if !ok {
+	compositeLogger, ok := proc.LogStream(logType).(*logger.CompositeLogger)
+	flusher, canFlush := w.(http.Flusher)
+	if !ok || !canFlush {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 
-	s, err := compositeLogger.ReadLog(-1600, 0)
-	if err != nil {
-		fmt.Println(err)
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	w.Header().Set("Transfer-Encoding", "chunked")
-	w.WriteHeader(http.StatusOK)
-
-	_, _ = w.Write([]byte(s))
-	flusher, _ := w.(http.Flusher)
-	flusher.Flush()
+	// subscribe before reading the tail, so that nothing is lost in between
 	ch := make(chan []byte, 100)
 	chanLogger := logger.NewChanLogger(ch)
 	compositeLogger.AddLogger(chanLogger)
-	for {
-		text, ok := <-ch
-		if !ok {
-			break
-		}
-		_, err := w.Write(text)
-		if err != nil {
-			break
-		}
-		flusher.Flush()
-	}
-	compositeLogger.RemoveLogger(chanLogger)
-	_ = chanLogger.Close()
+	defer func() {
+		compositeLogger.RemoveLogger(chanLogger)
+		_ = chanLogger.Close()
+	}()
 
+	// not every logger can be read back (e.g. /dev/stdout)
+	tail, err := compositeLogger.ReadLog(-1600, 0)
+	if err != nil {
+		tail = ""
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(tail))
+	flusher.Flush()
+
+	// an idle program produces nothing more, and its logger is already closed
+	if !proc.IsRunning() {
+		return
+	}
+	for {
+		select {
+		case <-req.Context().Done():
+			return
+		case text, open := <-ch:
+			if !open {
+				return
+			}
+			if _, err := w.Write(text); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
 }
