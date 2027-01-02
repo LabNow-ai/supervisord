@@ -22,5 +22,6 @@ LABEL maintainer="postmaster@labnow.ai"
 COPY --from=builder /opt/supervisord /opt/supervisord
 WORKDIR /opt/supervisord/
 EXPOSE 9001
+ENV STATIC_DIR=/opt/supervisord/webgui
 VOLUME ["/var/log/supervisord/"]
 CMD ["/opt/supervisord/supervisord", "-c", "/opt/etc/supervisord.conf"]
