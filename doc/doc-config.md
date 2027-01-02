@@ -26,14 +26,19 @@ EOF
 ./supervisord -c supervisor.conf
 ```
 
-The configuration file is autodetected in the following order:
+When no configuration file is specified with `-c` or `--configuration`, supervisord
+searches for one in this order:
 
-1. `$CWD/supervisord.conf`
-2. `$CWD/etc/supervisord.conf`
+1. `./supervisord.ini`
+2. `./etc/supervisord.conf`
 3. `/etc/supervisord.conf`
-4. `/etc/supervisor/supervisord.conf` (since Supervisor 3.3.0)
-5. `../etc/supervisord.conf`, relative to the executable
-6. `../supervisord.conf`, relative to the executable
+4. `/etc/supervisor/supervisord.conf`
+5. `../etc/supervisord.conf`
+6. `../supervisord.conf`
+7. `./supervisord.conf`
+
+Relative paths in this list are resolved from the current working directory, not
+the executable's directory. The first existing file is used.
 
 Show the installed binary version with:
 

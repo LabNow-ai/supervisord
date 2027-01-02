@@ -4,7 +4,7 @@
 [![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/LabNow-ai/supervisord/ci.yml?branch=main)](https://github.com/LabNow-ai/supervisord/actions/workflows/ci.yml)
 [![Recent Code Update](https://img.shields.io/github/last-commit/LabNow-ai/supervisord.svg)](https://github.com/LabNow-ai/supervisord/stargazers)
 
-Please generously STAR★ our project or donate to us! [![GitHub Stars](https://img.shields.io/github/stars/LabNow-ai/supervisord.svg?label=Stars)](https://github.com/LabNow-ai/supervisord/stargazers)
+If you find this project useful, please consider giving it a star: [![GitHub Stars](https://img.shields.io/github/stars/LabNow-ai/supervisord.svg?label=Stars)](https://github.com/LabNow-ai/supervisord/stargazers)
 
 Discussion and contributions are welcome:
 [![Join the Discord Chat](https://img.shields.io/badge/Discuss_on-Discord-green)](https://discord.gg/kHUzgQxgbJ)
@@ -12,22 +12,20 @@ Discussion and contributions are welcome:
 
 ## Overview
 
-`supervisord` is a Go implementation of [supervisord](http://supervisord.org). It manages, starts, stops, and restarts processes from a configuration file without requiring a Python runtime.
+`supervisord` is a Go implementation of [supervisord](http://supervisord.org) that manages processes from a configuration file without requiring a Python runtime. In addition to keeping long-running services healthy, it includes a built-in cron scheduler for running programs on a recurring schedule, so scheduled jobs can be managed alongside supervised processes.
 
 The project is forked from [ochinchina/supervisord](https://github.com/ochinchina/supervisord), with thanks to its maintainers and contributors.
 
-## Main features and modules
+## Key features
 
 - **Process supervision**: configure programs, priorities, dependencies, restart policies, lifecycle hooks, logs, and process groups.
-- **Cron jobs**: schedule program runs with standard cron expressions or cron descriptors, with overlap protection and run timeouts.
-- **Control interfaces**: manage processes through the HTTP API, `supervisord ctl`, Web UI, and XML-RPC.
+- **Scheduled jobs**: run programs on cron schedules using standard expressions or descriptors, with overlap protection and configurable timeouts.
+- **Control interfaces**: manage processes through `supervisord ctl`, the Web UI, XML-RPC, and the HTTP API, which also supports managing cron jobs.
 - **Observability**: redirect process logs, send events and syslog output, and expose Prometheus metrics.
 - **Deployment**: run directly on Linux, as a daemon or OS service, or inside a container.
 - **Configuration**: support INI-style configuration, included files, environment files, groups, and Docker-friendly settings.
 
 See [DeepWiki](https://deepwiki.com/LabNow-ai/supervisord) for additional project documentation.
-
-## Basic usage
 
 ## Installation and build
 
