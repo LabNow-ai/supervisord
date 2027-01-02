@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -231,7 +232,47 @@ func TestConfigSub(t *testing.T) {
 		t.Error("Fail to get changed programs")
 	}
 
-	if len(diff.ChangedGroups) != 1 || diff.ChangedGroups[0] != "test3" {
-		t.Error("Fail to get changed programs")
+	// "test" changed too: its member test2 no longer exists
+	if !slices.Equal(diff.ChangedGroups, []string{"test", "test3"}) {
+		t.Errorf("Fail to get changed groups: %v", diff.ChangedGroups)
+	}
+}
+
+// changes inside an explicit group, including numprocs programs, mark the group
+func TestSubDetectsChangesInsideGroups(t *testing.T) {
+	load := func(content string) *Config {
+		t.Helper()
+		file := filepath.Join(t.TempDir(), "supervisord.conf")
+		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c := NewConfig(file)
+		if _, err := c.Load(); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	base := "[program:a]\ncommand=/bin/a\n[program:n]\ncommand=/bin/n\nnumprocs=2\nprocess_name=%(program_name)s_%(process_num)d\n" +
+		"[program:solo]\ncommand=/bin/s\n[group:g]\nprograms=a,n\n"
+	for name, content := range map[string]string{
+		"program":        strings.Replace(base, "/bin/a", "/bin/a2", 1),
+		"numprocs":       strings.Replace(base, "/bin/n", "/bin/n2", 1),
+		"member removed": strings.Replace(base, "programs=a,n", "programs=a", 1),
+	} {
+		diff, err := load(content).Sub(load(base))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(diff.ChangedGroups, "g") {
+			t.Errorf("%s: %+v", name, diff)
+		}
+	}
+	same := load(base)
+	diff, _ := same.Sub(same)
+	if len(diff.AddedGroups)+len(diff.ChangedGroups)+len(diff.RemovedGroups) != 0 {
+		t.Errorf("no change expected: %+v", diff)
+	}
+	if got := len(same.GetProgramEntriesInGroup("g")); got != 3 {
+		t.Errorf("group g has %d programs, want 3", got)
 	}
 }

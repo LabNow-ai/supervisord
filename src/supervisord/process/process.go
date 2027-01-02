@@ -544,6 +544,11 @@ func (p *Process) getStartRetries() int32 {
 	return int32(p.config.GetInt("startretries", 3))
 }
 
+// AutoStart tells whether the program starts when supervisord starts
+func (p *Process) AutoStart() bool {
+	return p.isAutoStart()
+}
+
 func (p *Process) isAutoStart() bool {
 	// a cron program runs on its schedule only, unless autostart is set explicitly
 	return p.config.GetBool("autostart", !p.isCronProgram())

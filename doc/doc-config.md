@@ -212,7 +212,7 @@ Examples:
 - **`autostart`** defaults to `false` for cron programs. With `autostart=true` the program also runs once when supervisord starts; a reload does not run it again unless its settings changed.
 - **`stopasgroup`** (and therefore `killasgroup`) defaults to `true` for cron programs, so `cron_timeout` and `stop` also end the children of a shell script.
 - Bulk starts (`start all`, `start group:*`, start group) skip cron programs. Name a program to start it by hand.
-- `ctl update` restarts the services of a changed group but neither starts nor interrupts its cron programs. It detects changes of programs outside a `[group:x]` section and changes of the group section itself; use `ctl reload` after editing a program inside a group.
+- `ctl update` neither starts nor interrupts cron programs. See [Applying changes with `ctl update`](#applying-changes-with-ctl-update).
 - A run is **successful** only if it exits with `0`. Set `exitcodes` to accept other codes.
 - **`cron_failure_action`** is a command started when a run fails or times out, with the environment variables `SUPERVISOR_PROCESS_NAME`, `SUPERVISOR_GROUP_NAME`, `CRON_STATUS` (`failed` or `timeout`) and `CRON_EXIT_CODE`. It is not run in a shell (use `sh -c '...'` if needed) and is killed after one minute. Set it in `[program-default]` to cover every program, including API-managed jobs.
 - The last 20 runs of each cron program are kept in memory. They are lost when supervisord restarts or the program is recreated by a configuration change.
@@ -312,6 +312,17 @@ envFiles=global.env,prod.env
 ## Group
 
 Section "group" is supported and you can set "programs" item
+
+## Applying changes with `ctl update`
+
+`ctl update [group...]` compares the configuration files with what is running, group by group.
+A program outside any `[group:x]` section is a group of its own.
+
+- A group **changed** if a program in it was added, removed or modified, or its `programs` list
+  changed. The whole group is updated: programs which left it are stopped and removed, and all its
+  services are restarted, including the unmodified ones.
+- A **new** group starts its services with `autostart=true`.
+- A **removed** group is stopped and removed.
 
 ## Events
 

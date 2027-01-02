@@ -566,6 +566,27 @@ func (rc *UpdateCommand) Execute(args []string) error {
 	}
 	groups := rc.Args.Groups
 
+	// removed groups go first: a program moved to another group is then created
+	// by that group instead of being removed again with its old one
+	for _, group := range result.RemovedGroup {
+		if rc.ShouldOperateOnGroup(group, groups) {
+			_, err := client.StopProcessGroup(group, true)
+			if err != nil {
+				fmt.Printf("Fail to stop process group %s: %v\n", group, err)
+			} else {
+				fmt.Printf("Succeed to stop process group %s\n", group)
+			}
+			reply, err := client.RemoveProcessGroup(group)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Fail to remove process group %s: %v\n", group, err)
+			} else if !reply.Success {
+				fmt.Fprintf(os.Stderr, "Fail to remove process group %s\n", group)
+			} else {
+				fmt.Printf("Process group %s is removed successfully\n", group)
+			}
+		}
+	}
+
 	for _, group := range result.AddedGroup {
 		if rc.ShouldOperateOnGroup(group, groups) {
 			reply, err := client.AddProcessGroup(group)
@@ -575,6 +596,9 @@ func (rc *UpdateCommand) Execute(args []string) error {
 				fmt.Fprintf(os.Stderr, "Fail to add process group %s\n", group)
 			} else {
 				fmt.Printf("Process group %s is added successfully\n", group)
+				if _, err := client.RestartProcessGroupServices(group, true); err != nil {
+					fmt.Fprintf(os.Stderr, "Fail to start process group %s: %v\n", group, err)
+				}
 			}
 		}
 	}
@@ -592,30 +616,11 @@ func (rc *UpdateCommand) Execute(args []string) error {
 			fmt.Fprintf(os.Stderr, "Fail to add process group %s\n", group)
 			continue
 		}
-		fmt.Printf("Process group %s is added successfully\n", group)
-		if _, err := client.RestartProcessGroupServices(group); err != nil {
+		fmt.Printf("Process group %s is updated successfully\n", group)
+		if _, err := client.RestartProcessGroupServices(group, false); err != nil {
 			fmt.Fprintf(os.Stderr, "Fail to restart process group %s: %v\n", group, err)
 		} else {
 			fmt.Printf("Process group %s is restarted (cron programs keep their schedule)\n", group)
-		}
-	}
-
-	for _, group := range result.RemovedGroup {
-		if rc.ShouldOperateOnGroup(group, groups) {
-			_, err := client.StopProcessGroup(group, true)
-			if err != nil {
-				fmt.Printf("Fail to stop process group %s: %v\n", group, err)
-			} else {
-				fmt.Printf("Succeed to stop process group %s\n", group)
-			}
-			reply, err := client.RemoveProcessGroup(group)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Fail to remove process group %s: %v\n", group, err)
-			} else if !reply.Success {
-				fmt.Fprintf(os.Stderr, "Fail to remove process group %s\n", group)
-			} else {
-				fmt.Printf("Process group %s is removed successfully\n", group)
-			}
 		}
 	}
 

@@ -26,7 +26,7 @@ func TestRestartGroupLeavesCronPrograms(t *testing.T) {
 	web, job := s.procMgr.Find("web"), s.procMgr.Find("job")
 	defer web.Stop(true)
 	var reply struct{ Success bool }
-	if err := s.RestartProcessGroupServices(nil, &struct{ Name string }{"app"}, &reply); err != nil {
+	if err := s.RestartProcessGroupServices(nil, &RestartGroupArgs{Name: "app"}, &reply); err != nil {
 		t.Fatal(err)
 	}
 	if !web.IsRunning() {
@@ -47,7 +47,7 @@ func TestRoutesRequireAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 	started := make(chan struct{})
-	addr := "127.0.0.1:19877"
+	addr := freeAddr(t)
 	go s.xmlRPC.StartInetHTTPServer("u", "p", addr, s, nil, func() { close(started) })
 	<-started
 	defer s.xmlRPC.Stop()
