@@ -82,7 +82,13 @@ release:
   prerelease: auto
   name_template: "{{.ProjectName}}-v{{.Version}}"
 
+# Needs "upx" on PATH (installed in CI); goreleaser only warns and skips if it is missing.
+# Linux only: UPX output does not run reliably on macOS and trips antivirus on Windows.
 upx:
-  - enabled: false
+  - enabled: true
     ids:
+      - dynamic
       - static
+    goos:
+      - linux
+    compress: best  # NRV: LZMA is smaller but makes every start several times slower

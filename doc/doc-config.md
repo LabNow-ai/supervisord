@@ -8,7 +8,10 @@ go mod tidy
 GOOS=linux CGO_ENABLED=0 go build -tags release,nethttpomithttp2 -trimpath -ldflags "-s -w" -o supervisord
 ```
 
-Optionally, use [UPX](https://upx.github.io/) to reduce the executable size.
+Released Linux binaries and the Docker image are compressed with [UPX](https://upx.github.io/) (`--best`).
+To do the same for your own build run `upx --best supervisord`. A compressed binary is about a third of the
+size but takes some tens of milliseconds longer on every start, including each `ctl` call. Build the image with
+`--build-arg ENABLE_UPX=false` to skip compression.
 
 ## Starting supervisord
 
