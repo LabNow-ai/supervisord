@@ -703,6 +703,24 @@ func (r *XMLRPCClient) AddProcessGroup(group string) (reply struct{ Success bool
 	return
 }
 
+// RestartProcessGroupServices restarts the non-cron processes of a group
+func (r *XMLRPCClient) RestartProcessGroupServices(group string, onlyAutoStart bool) (reply struct{ Success bool }, err error) {
+	ins := struct {
+		Name          string
+		OnlyAutoStart bool
+	}{
+		Name:          group,
+		OnlyAutoStart: onlyAutoStart,
+	}
+	r.post("supervisor.restartProcessGroupServices", &ins, func(body io.ReadCloser, procError error) {
+		err = procError
+		if err == nil {
+			err = xml.DecodeClientResponse(body, &reply)
+		}
+	})
+	return
+}
+
 func (r *XMLRPCClient) RemoveProcessGroup(group string) (reply struct{ Success bool }, err error) {
 	ins := struct {
 		Name string

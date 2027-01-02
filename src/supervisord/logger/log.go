@@ -1,6 +1,7 @@
 package logger
 
 import (
+	"bytes"
 	"container/ring"
 	"errors"
 	"fmt"
@@ -105,7 +106,8 @@ type NullLocker struct {
 // ChanLogger write log message by channel
 type ChanLogger struct {
 	channel chan []byte
-	once    sync.Once
+	lock    sync.Mutex // guards closed, and sends against close
+	closed  bool
 }
 
 // CompositeLogger dispatch the log message to other loggers
@@ -559,16 +561,28 @@ func (l *ChanLogger) SetPid(pid int) {
 }
 
 // Write log to the channel
+// It never blocks: a slow reader loses data instead of stalling the program.
 func (l *ChanLogger) Write(p []byte) (int, error) {
-	l.channel <- p
+	data := bytes.Clone(p) // the caller reuses p
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	if !l.closed {
+		select {
+		case l.channel <- data:
+		default:
+		}
+	}
 	return len(p), nil
 }
 
 // Close ChanLogger — safe to call multiple times
 func (l *ChanLogger) Close() error {
-	l.once.Do(func() {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	if !l.closed {
+		l.closed = true
 		close(l.channel)
-	})
+	}
 	return nil
 }
 

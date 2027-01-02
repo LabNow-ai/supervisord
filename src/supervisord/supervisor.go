@@ -403,7 +403,7 @@ func (s *Supervisor) StopProcessGroup(r *http.Request, args *StartProcessArgs, r
 	finishedProcCh := make(chan *process.Process)
 
 	n := s.procMgr.AsyncForEachProcess(func(proc *process.Process) {
-		if proc.GetGroup() == args.Name && !proc.IsRunning() {
+		if proc.GetGroup() == args.Name && proc.IsRunning() {
 
 			proc.Stop(args.Wait)
 		}
@@ -838,16 +838,15 @@ func toLogLevel(level string) log.Level {
 // ReloadConfig reloads supervisord configuration file
 func (s *Supervisor) ReloadConfig(r *http.Request, args *struct{}, reply *struct{ Value [][][]string }) error {
 	log.Info("start to reload config")
-	s.pendingConfig = config.NewConfig(s.activeConfig.GetConfigFile())
+	s.lock.Lock()
+	defer s.lock.Unlock()
 
-	_, err := s.pendingConfig.Load()
-	if err != nil {
+	pending := config.NewConfig(s.activeConfig.GetConfigFile())
+	if _, err := pending.Load(); err != nil {
 		log.Error("failed to load config: ", err)
 		return err
 	}
-
-	s.lock.Lock()
-	defer s.lock.Unlock()
+	s.pendingConfig = pending
 
 	result, err := s.pendingConfig.Sub(s.activeConfig)
 
@@ -861,36 +860,89 @@ func (s *Supervisor) ReloadConfig(r *http.Request, args *struct{}, reply *struct
 	return err
 }
 
-// AddProcessGroup adds a process group to the supervisor
+// AddProcessGroup applies the reloaded configuration of one group: new and changed
+// programs are (re)created but not started, programs which left the group are removed.
 func (s *Supervisor) AddProcessGroup(r *http.Request, args *struct{ Name string }, reply *struct{ Success bool }) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
 	reply.Success = false
+	if s.pendingConfig == nil {
+		return fmt.Errorf("call reloadConfig first")
+	}
 
 	programEntries := s.pendingConfig.GetProgramEntriesInGroup(args.Name)
+	if len(programEntries) == 0 {
+		return fmt.Errorf("no such group %s", args.Name)
+	}
 
+	members := make(map[string]bool)
 	for _, programEntry := range programEntries {
-		reply.Success = true
-		oldEntry, oldExist := s.activeConfig.GetEntry(programEntry.GetProgramName())
+		name := programEntry.GetProgramName()
+		members[name] = true
+		oldEntry, oldExist := s.activeConfig.GetEntry(name)
 		if !oldExist || !programEntry.IsSame(oldEntry) {
-			log.WithFields(log.Fields{"program": programEntry.GetProgramName(), "group": args.Name}).Info("the program is added or changed and will be created")
-			proc := s.procMgr.Remove(programEntry.GetProgramName())
+			log.WithFields(log.Fields{"program": name, "group": args.Name}).Info("the program is added or changed and will be created")
+			proc := s.procMgr.Remove(name)
 			// stop the old one
 			if proc != nil {
 				proc.Stop(true)
 			}
 			s.activeConfig.AddEntry(programEntry)
 
-			// create the new one but not start it, the client should call StartProcessGroup to start it
+			// create the new one but not start it, the client should start it
 			_ = s.procMgr.CreateProcess(s.GetSupervisorID(), programEntry)
-
 		}
 	}
-	if len(programEntries) > 0 {
-		return nil
+
+	for _, oldEntry := range s.activeConfig.GetProgramEntriesInGroup(args.Name) {
+		if name := oldEntry.GetProgramName(); !members[name] {
+			s.removeProgram(name, args.Name)
+		}
 	}
-	return fmt.Errorf("no such group %s", args.Name)
+	s.activeConfig.SyncGroupSection(args.Name, s.pendingConfig)
+	reply.Success = true
+	return nil
+}
+
+// removeProgram stops and forgets a program. The caller must hold s.lock.
+func (s *Supervisor) removeProgram(name, group string) {
+	log.WithFields(log.Fields{"program": name, "group": group}).Info("the program is removed and will be stopped")
+	s.activeConfig.RemoveProgram(name)
+	if proc := s.procMgr.Remove(name); proc != nil {
+		proc.Stop(true)
+	}
+}
+
+// RestartGroupArgs are the arguments of RestartProcessGroupServices
+type RestartGroupArgs struct {
+	Name          string
+	OnlyAutoStart bool // for a new group: start only what would start on boot
+}
+
+// RestartProcessGroupServices restarts the processes of a group after "ctl update".
+// Cron programs are left to their schedule: neither started nor interrupted.
+func (s *Supervisor) RestartProcessGroupServices(r *http.Request, args *RestartGroupArgs, reply *struct{ Success bool }) error {
+	var services []*process.Process
+	s.procMgr.ForEachProcess(func(proc *process.Process) {
+		if proc.GetGroup() == args.Name && proc.CronSchedule() == "" && (!args.OnlyAutoStart || proc.AutoStart()) {
+			services = append(services, proc)
+		}
+	})
+
+	var failed []string
+	// outside ForEachProcess: starting and stopping can take long
+	for _, proc := range services {
+		proc.Restart()
+		if !proc.IsRunning() {
+			failed = append(failed, proc.GetName())
+		}
+	}
+	if len(failed) > 0 {
+		return faults.NewFault(faults.Failed, fmt.Sprintf("fail to start %s", strings.Join(failed, ", ")))
+	}
+	reply.Success = true
+	return nil
 }
 
 // RemoveProcessGroup removes a process group from the supervisor
@@ -900,22 +952,18 @@ func (s *Supervisor) RemoveProcessGroup(r *http.Request, args *struct{ Name stri
 
 	reply.Success = false
 
-	gprogramEntries := s.activeConfig.GetProgramEntriesInGroup(args.Name)
-
-	for _, programEntry := range gprogramEntries {
-		reply.Success = true
-		log.WithFields(log.Fields{"program": programEntry.GetProgramName(), "group": args.Name}).Info("the program is removed and will be stopped")
-		s.activeConfig.RemoveProgram(programEntry.GetProgramName())
-		proc := s.procMgr.Remove(programEntry.GetProgramName())
-		if proc != nil {
-			proc.Stop(true)
-		}
+	programEntries := s.activeConfig.GetProgramEntriesInGroup(args.Name)
+	if len(programEntries) == 0 {
+		return fmt.Errorf("no such group %s", args.Name)
 	}
-	if len(gprogramEntries) > 0 {
-		return nil
+	for _, programEntry := range programEntries {
+		s.removeProgram(programEntry.GetProgramName(), args.Name)
 	}
-
-	return fmt.Errorf("no such group %s", args.Name)
+	if s.pendingConfig != nil {
+		s.activeConfig.SyncGroupSection(args.Name, s.pendingConfig)
+	}
+	reply.Success = true
+	return nil
 }
 
 // ReadProcessStdoutLog reads stdout of given program

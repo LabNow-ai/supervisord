@@ -31,18 +31,21 @@ func (p *program) Start(s service.Service) error {
 
 func (p *program) run() {
 	log.SetOutput(logger.NewReformatLog(os.Stdout))
-	if options.shouldDaemonize() {
-		logFile := getSupervisordLogFile(options.Configuration)
-		p.supervisor, _ = initServer()
-		pidfile := p.supervisor.GetPidFile()
-		Daemonize(logFile, pidfile, func() {
-			p.supervisor.WaitForExit()
-		})
-	} else {
-		p.supervisor, _ = initServer()
-		p.supervisor.WaitForExit()
-		//runServer()
+	p.supervisor, _ = initServer()
+	p.supervisor.WaitForExit()
+}
+
+// daemonFiles returns the log and pid file of the daemon without starting anything
+func daemonFiles() (string, string) {
+	loadEnvFile()
+	if options.Configuration == "" {
+		options.Configuration, _ = findSupervisordConf()
 	}
+	s := NewSupervisor(options.Configuration)
+	if _, err := s.activeConfig.Load(); err != nil {
+		log.WithFields(log.Fields{"error": err}).Warn("fail to load configuration")
+	}
+	return getSupervisordLogFile(options.Configuration), s.GetPidFile()
 }
 
 // Stop supervised service
@@ -152,7 +155,16 @@ func (sc *ServiceCommand) RunServer() error {
 	}
 
 	stopOnShutdown(prg)
-	return s.Run()
+	if !options.shouldDaemonize() {
+		return s.Run()
+	}
+	// fork before anything is started: the parent returns (and exits), only the
+	// child reads the configuration again and runs programs and servers
+	logFile, pidFile := daemonFiles()
+	Daemonize(logFile, pidFile, func() {
+		err = s.Run()
+	})
+	return err
 }
 
 func showUsage() {

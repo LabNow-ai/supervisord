@@ -22,7 +22,16 @@ func (p *Process) restartOnChange() {
 	if p.isCronProgram() && !p.isStarting() && !p.IsRunning() {
 		return
 	}
+	p.Restart()
+}
+
+// Restart stops the program and starts it again. Stop returns before the
+// goroutine of the old run is done, and Start is ignored until then.
+func (p *Process) Restart() {
 	p.Stop(true)
+	for deadline := time.Now().Add(10 * time.Second); p.isStarting() && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
 	p.Start(true)
 }
 
@@ -43,6 +52,15 @@ func (p *Process) Config() *config.Entry {
 // If "cron_timeout" (seconds, counted from the trigger) is set, a run that
 // exceeds it is stopped.
 func (p *Process) RunScheduled() bool {
+	return p.runCronJob(TriggerSchedule)
+}
+
+// RunManual is RunScheduled for a run requested by a user
+func (p *Process) RunManual() bool {
+	return p.runCronJob(TriggerManual)
+}
+
+func (p *Process) runCronJob(trigger string) bool {
 	p.scheduleLock.Lock()
 	defer p.scheduleLock.Unlock()
 
@@ -52,12 +70,17 @@ func (p *Process) RunScheduled() bool {
 	}
 
 	// a cron run must start even if a "oneshot" program already has an exit code
-	runID, ok := p.start(false, true)
+	startedAt := time.Now()
+	previous := p.command()
+	runID, ok := p.start(false, true, func(runID int64) {
+		p.finishCronRun(runID, trigger, startedAt, previous)
+	})
 	if !ok {
 		logger.Warn("skip scheduled run: previous run is still active")
 		return false
 	}
-	p.lastTrigger.Store(time.Now().UnixNano())
+	p.lastTrigger.Store(startedAt.UnixNano())
+	p.recordRunStart(CronRun{ID: runID, Trigger: trigger, Start: startedAt, Status: RunRunning})
 
 	if timeout := p.config.GetInt("cron_timeout", 0); timeout > 0 {
 		time.AfterFunc(time.Duration(timeout)*time.Second, func() {
@@ -76,6 +99,7 @@ func (p *Process) stopIfStillRunning(runID int64) {
 		return
 	}
 	log.WithFields(log.Fields{"program": p.GetName()}).Warn("cron_timeout exceeded, stopping the program")
+	p.timedOutRun.Store(runID)
 	p.Stop(false)
 }
 

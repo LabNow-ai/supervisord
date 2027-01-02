@@ -40,6 +40,9 @@ searches for one in this order:
 Relative paths in this list are resolved from the current working directory, not
 the executable's directory. The first existing file is used.
 
+The server uses a path given with `-c` as is. If that file does not exist, the server does
+not search the list: it starts with an empty configuration (no programs, no HTTP server).
+
 Show the installed binary version with:
 
 ```shell
@@ -86,6 +89,10 @@ Start supervisord as a daemon with:
 ```shell
 ./supervisord -c supervisor.conf -d
 ```
+
+The command returns immediately and the daemon writes the `pidfile` set in `[supervisord]`.
+A second start with the same pid file fails. Do not use `-d` in a container, where
+supervisord should stay in the foreground.
 
 The `supervisord ctl` commands require an enabled HTTP server in `[inet_http_server]` and a correctly configured `serverurl`. Unix domain sockets are not currently supported for this purpose.
 
@@ -205,6 +212,10 @@ Examples:
 - **`autostart`** defaults to `false` for cron programs. With `autostart=true` the program also runs once when supervisord starts; a reload does not run it again unless its settings changed.
 - **`stopasgroup`** (and therefore `killasgroup`) defaults to `true` for cron programs, so `cron_timeout` and `stop` also end the children of a shell script.
 - Bulk starts (`start all`, `start group:*`, start group) skip cron programs. Name a program to start it by hand.
+- `ctl update` neither starts nor interrupts cron programs. See [Applying changes with `ctl update`](#applying-changes-with-ctl-update).
+- A run is **successful** only if it exits with `0`. Set `exitcodes` to accept other codes.
+- **`cron_failure_action`** is a command started when a run fails or times out, with the environment variables `SUPERVISOR_PROCESS_NAME`, `SUPERVISOR_GROUP_NAME`, `CRON_STATUS` (`failed` or `timeout`) and `CRON_EXIT_CODE`. It is not run in a shell (use `sh -c '...'` if needed) and is killed after one minute. Set it in `[program-default]` to cover every program, including API-managed jobs.
+- The last 20 runs of each cron program are kept in memory. They are lost when supervisord restarts or the program is recreated by a configuration change.
 - **`startsecs`** defaults to `0` for cron programs, so a short successful run is not treated as a start failure.
 - **`autorestart`** defaults to `false` for cron programs. Failed runs wait for the next scheduled trigger unless `autorestart=true` or another explicit value is configured.
 - A new trigger is skipped when the previous run is still starting or running.
@@ -220,6 +231,7 @@ The cron API is available below the HTTP server only. It supports:
 |--------|------|---------|
 | `GET` | `/cron/list` | List cron programs and their schedule, state, exit status, next run, and last trigger. |
 | `POST` | `/cron/{name}/run` | Trigger a run immediately. |
+| `GET` | `/cron/{name}/history` | Recent runs, newest first: trigger, start, end, status, exit code. |
 | `PUT` | `/cron/{name}` | Create or update an API-managed cron job. |
 | `DELETE` | `/cron/{name}` | Delete an API-managed cron job. |
 
@@ -301,6 +313,17 @@ envFiles=global.env,prod.env
 
 Section "group" is supported and you can set "programs" item
 
+## Applying changes with `ctl update`
+
+`ctl update [group...]` compares the configuration files with what is running, group by group.
+A program outside any `[group:x]` section is a group of its own.
+
+- A group **changed** if a program in it was added, removed or modified, or its `programs` list
+  changed. The whole group is updated: programs which left it are stopped and removed, and all its
+  services are restarted, including the unmodified ones.
+- A **new** group starts its services with `autostart=true`.
+- A **removed** group is stopped and removed.
+
 ## Events
 
 Supervisord 3.x defined events are supported partially. Now it supports following events:
@@ -376,6 +399,9 @@ CMD ["/opt/supervisord/supervisord"]
 The Prometheus node exporter supported supervisord metrics are now integrated into the supervisor. So there is no need to deploy an extra node_exporter to collect the supervisord metrics. To collect the metrics, the port parameter in section "inet_http_server" must be configured and the metrics server is started on the path /metrics of the supervisor http server.
 
 For example, if the port parameter in "inet_http_server" is "127.0.0.1:9001" and then the metrics server should be accessed in url "http://127.0.0.1:9001/metrics"
+
+If `username` and `password` are set on the HTTP server, `/metrics` requires them too
+(configure `basic_auth` in the Prometheus scrape job).
 
 ## Register service
 

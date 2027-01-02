@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -565,48 +566,8 @@ func (rc *UpdateCommand) Execute(args []string) error {
 	}
 	groups := rc.Args.Groups
 
-	for _, group := range result.AddedGroup {
-		if rc.ShouldOperateOnGroup(group, groups) {
-			reply, err := client.AddProcessGroup(group)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Fail to add process group %s: %v\n", group, err)
-			} else if !reply.Success {
-				fmt.Fprintf(os.Stderr, "Fail to add process group %s\n", group)
-			} else {
-				fmt.Printf("Process group %s is added successfully\n", group)
-			}
-		}
-	}
-
-	if len(result.ChangedGroup) > 0 {
-		allProcesses, _ := client.GetAllProcessInfo()
-		for _, group := range result.ChangedGroup {
-			if rc.ShouldOperateOnGroup(group, groups) {
-				reply, err := client.AddProcessGroup(group)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "Fail to add process group %s: %v\n", group, err)
-				} else if !reply.Success {
-					fmt.Fprintf(os.Stderr, "Fail to add process group %s\n", group)
-				} else {
-					fmt.Printf("Process group %s is added successfully\n", group)
-					for _, procInfo := range allProcesses.Value {
-						if procInfo.Group == group {
-							_, _ = client.StopProcess(procInfo.Name, true)
-							r, err := client.StartProcess(procInfo.Name, true)
-							if err != nil {
-								fmt.Fprintf(os.Stderr, "Fail to start process %s: %v\n", procInfo.Name, err)
-							} else if !r.Success {
-								fmt.Fprintf(os.Stderr, "Fail to start process %s\n", procInfo.Name)
-							} else {
-								fmt.Printf("Process %s is started successfully\n", procInfo.Name)
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-
+	// removed groups go first: a program moved to another group is then created
+	// by that group instead of being removed again with its old one
 	for _, group := range result.RemovedGroup {
 		if rc.ShouldOperateOnGroup(group, groups) {
 			_, err := client.StopProcessGroup(group, true)
@@ -623,6 +584,43 @@ func (rc *UpdateCommand) Execute(args []string) error {
 			} else {
 				fmt.Printf("Process group %s is removed successfully\n", group)
 			}
+		}
+	}
+
+	for _, group := range result.AddedGroup {
+		if rc.ShouldOperateOnGroup(group, groups) {
+			reply, err := client.AddProcessGroup(group)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Fail to add process group %s: %v\n", group, err)
+			} else if !reply.Success {
+				fmt.Fprintf(os.Stderr, "Fail to add process group %s\n", group)
+			} else {
+				fmt.Printf("Process group %s is added successfully\n", group)
+				if _, err := client.RestartProcessGroupServices(group, true); err != nil {
+					fmt.Fprintf(os.Stderr, "Fail to start process group %s: %v\n", group, err)
+				}
+			}
+		}
+	}
+
+	for _, group := range result.ChangedGroup {
+		if !rc.ShouldOperateOnGroup(group, groups) {
+			continue
+		}
+		reply, err := client.AddProcessGroup(group)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Fail to add process group %s: %v\n", group, err)
+			continue
+		}
+		if !reply.Success {
+			fmt.Fprintf(os.Stderr, "Fail to add process group %s\n", group)
+			continue
+		}
+		fmt.Printf("Process group %s is updated successfully\n", group)
+		if _, err := client.RestartProcessGroupServices(group, false); err != nil {
+			fmt.Fprintf(os.Stderr, "Fail to restart process group %s: %v\n", group, err)
+		} else {
+			fmt.Printf("Process group %s is restarted (cron programs keep their schedule)\n", group)
 		}
 	}
 
@@ -779,7 +777,8 @@ func (lc *LogtailCommand) Execute(args []string) error {
 	}
 
 	if lc.Continuous {
-		client := http.Client{Timeout: 30 * time.Second}
+		// no timeout: following a log lasts as long as the program runs
+		client := http.Client{}
 		req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/logtail/%s/%s", ctlCommand.getServerURL(), lc.Args.Program, logType), http.NoBody)
 		if err != nil {
 			fmt.Printf("Fail to create request to %s\n", ctlCommand.getServerURL())
@@ -794,17 +793,23 @@ func (lc *LogtailCommand) Execute(args []string) error {
 			return err
 		}
 		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("fail to tail log of program %s: %s", lc.Args.Program, resp.Status)
+		}
 
 		buffer := make([]byte, 1024)
 		for {
 			n, err := resp.Body.Read(buffer)
-			if err != nil {
-				return err
-			}
-			if lc.Args.LogType == "stdout" {
+			if logType == "stdout" {
 				os.Stdout.Write(buffer[:n])
 			} else {
 				os.Stderr.Write(buffer[:n])
+			}
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			if err != nil {
+				return err
 			}
 		}
 

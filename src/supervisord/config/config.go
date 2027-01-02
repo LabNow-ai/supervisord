@@ -434,15 +434,46 @@ func (c *Config) GetEntry(name string) (*Entry, bool) {
 	return entry, ok
 }
 
+// GetProgramEntriesInGroup returns the programs which are members of the group.
+// A program outside any [group:x] section forms a group of its own name.
 func (c *Config) GetProgramEntriesInGroup(group string) []*Entry {
-	programs := c.GetGroupProgram(group)
-	result := make([]*Entry, 0)
-	for _, program := range programs {
-		if entry, ok := c.GetEntry(program); ok && entry.IsProgram() {
-			result = append(result, entry)
+	return sortProgram(c.GetEntries(func(entry *Entry) bool {
+		return entry.IsProgram() && entry.Group == group
+	}))
+}
+
+// SyncGroupSection copies (or removes) the [group:x] section from another configuration
+func (c *Config) SyncGroupSection(group string, from *Config) {
+	key := "group:" + group
+	entry, ok := from.GetEntry(key)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ok {
+		c.entries[key] = entry
+	} else {
+		delete(c.entries, key)
+	}
+}
+
+// groupMembers maps each group to its programs and its [group:x] section, if any
+func (c *Config) groupMembers() map[string]map[string]*Entry {
+	entries := c.snapshot()
+	groups := make(map[string]map[string]*Entry)
+	for key, entry := range entries {
+		if !entry.IsProgram() {
+			continue
+		}
+		if groups[entry.Group] == nil {
+			groups[entry.Group] = make(map[string]*Entry)
+		}
+		groups[entry.Group][key] = entry
+	}
+	for group, members := range groups {
+		if section, ok := entries["group:"+group]; ok {
+			members["group:"+group] = section
 		}
 	}
-	return result
+	return groups
 }
 
 // GetPrograms returns configuration entries of all programs
@@ -867,45 +898,39 @@ func (c *Config) Sub(other *Config) (*ConfigSubResult, error) {
 	}
 
 	mine, others := c.snapshot(), other.snapshot()
-
-	// Compare the new group entries with the old group entries to find out which groups are added, changed
-	for key, myEntry := range mine {
-		otherEntry, ok := others[key]
-		if !ok {
-			if myEntry.IsGroup() {
-				result.AddedGroups = append(result.AddedGroups, myEntry.GetGroupName())
-			} else if myEntry.IsProgram() {
-				if c.GetProgramGroup(myEntry.GetProgramName()) == myEntry.GetProgramName() {
-					result.AddedGroups = append(result.AddedGroups, myEntry.GetProgramName())
-				}
-				result.AddedPrograms = append(result.AddedPrograms, myEntry.GetProgramName())
-			}
-		} else if !myEntry.IsSame(otherEntry) {
-			if myEntry.IsGroup() {
-				result.ChangedGroups = append(result.ChangedGroups, myEntry.GetGroupName())
-			} else if myEntry.IsProgram() {
-				if c.GetProgramGroup(myEntry.GetProgramName()) == myEntry.GetProgramName() {
-					result.ChangedGroups = append(result.ChangedGroups, myEntry.GetProgramName())
-				}
-				result.ChangedPrograms = append(result.ChangedPrograms, myEntry.GetProgramName())
-			}
+	for key, entry := range mine {
+		if !entry.IsProgram() {
+			continue
 		}
-
+		if old, ok := others[key]; !ok {
+			result.AddedPrograms = append(result.AddedPrograms, entry.GetProgramName())
+		} else if !entry.IsSame(old) {
+			result.ChangedPrograms = append(result.ChangedPrograms, entry.GetProgramName())
+		}
+	}
+	for key, entry := range others {
+		if _, ok := mine[key]; !ok && entry.IsProgram() {
+			result.RemovedPrograms = append(result.RemovedPrograms, entry.GetProgramName())
+		}
 	}
 
-	for key, otherEntry := range others {
-		if _, ok := mine[key]; !ok {
-			if otherEntry.IsGroup() {
-				result.RemovedGroups = append(result.RemovedGroups, otherEntry.GetGroupName())
-			} else if otherEntry.IsProgram() {
-				if other.GetProgramGroup(otherEntry.GetProgramName()) == otherEntry.GetProgramName() {
-					result.RemovedGroups = append(result.RemovedGroups, otherEntry.GetProgramName())
-				}
-				result.RemovedPrograms = append(result.RemovedPrograms, otherEntry.GetProgramName())
-			}
-		} else {
-			// already compared in the previous loop
+	// a group changes if its members, their settings or its section change
+	groups, oldGroups := c.groupMembers(), other.groupMembers()
+	for name, members := range groups {
+		old, ok := oldGroups[name]
+		if !ok {
+			result.AddedGroups = append(result.AddedGroups, name)
+		} else if !maps.EqualFunc(members, old, (*Entry).IsSame) {
+			result.ChangedGroups = append(result.ChangedGroups, name)
 		}
+	}
+	for name := range oldGroups {
+		if _, ok := groups[name]; !ok {
+			result.RemovedGroups = append(result.RemovedGroups, name)
+		}
+	}
+	for _, list := range [][]string{result.AddedGroups, result.ChangedGroups, result.RemovedGroups} {
+		slices.Sort(list)
 	}
 
 	return result, nil
