@@ -123,3 +123,44 @@ func TestOverlapSkippedAndTimeout(t *testing.T) {
 	waitFor(t, proc.IsRunning)
 	waitFor(t, idle(proc))
 }
+
+func TestAutoStartDefaults(t *testing.T) {
+	for body, want := range map[string]bool{
+		"command=true\n":                               true,
+		"command=true\ncron=@yearly\n":                 false,
+		"command=true\ncron=@yearly\nautostart=true\n": true,
+	} {
+		if got := NewProcess("supervisord", loadProgram(t, body), nil).isAutoStart(); got != want {
+			t.Errorf("%q: autostart=%v, want %v", body, got, want)
+		}
+	}
+}
+
+// autostart=true means once at startup, not again on every reload
+func TestAutoStartRunsCronProgramOnce(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "out")
+	pm := NewManager()
+	proc := pm.CreateProcess("supervisord", loadProgram(t,
+		"command=sh -c 'echo x >> "+out+"'\ncron=@yearly\nautostart=true\n"))
+	defer pm.Remove("job")
+	pm.StartAutoStartPrograms()
+	waitFor(t, func() bool { return lines(out) == 1 && idle(proc)() })
+	pm.StartAutoStartPrograms()
+	time.Sleep(500 * time.Millisecond)
+	if n := lines(out); n != 1 {
+		t.Fatalf("expected 1 run, got %d", n)
+	}
+}
+
+// a child ignoring TERM must not keep a timed-out run active
+func TestTimeoutKillsChildren(t *testing.T) {
+	proc := NewProcess("supervisord", loadProgram(t,
+		"command=sh -c 'sh -c \"trap \\\"\\\" TERM; sleep 30\"; true'\ncron=@yearly\ncron_timeout=1\nstopwaitsecs=1\n"), nil)
+	proc.RunScheduled()
+	waitFor(t, proc.IsRunning)
+	waitFor(t, idle(proc))
+	if !proc.RunScheduled() {
+		t.Fatal("next run is blocked")
+	}
+	proc.Stop(true)
+}

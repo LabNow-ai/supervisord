@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/hashicorp/go-envparse"
 	"github.com/ochinchina/go-ini"
@@ -33,6 +34,29 @@ type Entry struct {
 	Group     string
 	Name      string
 	keyValues map[string]string
+	mu        sync.RWMutex // guards the keyValues reference, see Update
+}
+
+// values returns the current key-values. The map is replaced, never modified,
+// once the entry is loaded, so the caller may read it without a lock.
+func (c *Entry) values() map[string]string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.keyValues
+}
+
+func (c *Entry) value(key string) (string, bool) {
+	v, ok := c.values()[key]
+	return v, ok
+}
+
+// Update atomically replaces the settings of a loaded entry with those of other,
+// so that holders of this entry see the new values without being recreated.
+func (c *Entry) Update(other *Entry) {
+	values := other.values()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.keyValues = values
 }
 
 // IsProgram returns true if this is a program section
@@ -94,7 +118,7 @@ func (c *Entry) ContainProgram(program string) bool {
 // String dumps configuration as a string
 func (c *Entry) String() string {
 	buf := bytes.NewBuffer(make([]byte, 0))
-	for k, v := range c.keyValues {
+	for k, v := range c.values() {
 		fmt.Fprintf(buf, "%s=%s\n", k, v)
 	}
 
@@ -112,12 +136,13 @@ func (c *Entry) IsSame(other *Entry) bool {
 	if c.IsGroup() {
 		return other.IsGroup() && reflect.DeepEqual(c.GetPrograms(), other.GetPrograms())
 	}
-	if len(c.keyValues) != len(other.keyValues) {
+	values, otherValues := c.values(), other.values()
+	if len(values) != len(otherValues) {
 		return false
 	}
 
-	for k, v := range c.keyValues {
-		if otherV, ok := other.keyValues[k]; !ok || v != otherV {
+	for k, v := range values {
+		if otherV, ok := otherValues[k]; !ok || v != otherV {
 			return false
 		}
 	}
@@ -132,7 +157,7 @@ func (c *Entry) Clone() *Entry {
 		Name:      c.Name,
 		keyValues: make(map[string]string),
 	}
-	for k, v := range c.keyValues {
+	for k, v := range c.values() {
 		clone.keyValues[k] = v
 	}
 	return clone
@@ -145,16 +170,19 @@ type Config struct {
 	entries map[string]*Entry
 
 	//ProgramGroup *ProcessGroup
+
+	// guards entries, which can be changed at runtime while requests read it
+	mu sync.RWMutex
 }
 
 // NewEntry creates configuration entry
 func NewEntry(configDir string) *Entry {
-	return &Entry{configDir, "", "", make(map[string]string)}
+	return &Entry{ConfigDir: configDir, keyValues: make(map[string]string)}
 }
 
 // NewConfig creates Config object
 func NewConfig(configFile string) *Config {
-	return &Config{configFile, make(map[string]*Entry)}
+	return &Config{configFile: configFile, entries: make(map[string]*Entry)}
 }
 
 // create a new entry or return the already-exist entry
@@ -183,17 +211,24 @@ func (c *Config) Load() ([]string, error) {
 	return c.parse(myini), nil
 }
 
+// snapshot returns a copy of the entry map
+func (c *Config) snapshot() map[string]*Entry {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return maps.Clone(c.entries)
+}
+
 func (c *Config) GetGroups() []string {
 	programGroups := make(map[string]string)
 	groups := make(map[string]bool)
-	for _, entry := range c.entries {
+	for _, entry := range c.snapshot() {
 		if entry.IsGroup() {
 			for _, program := range entry.GetPrograms() {
 				programGroups[program] = entry.GetGroupName()
 			}
 		}
 	}
-	for _, entry := range c.entries {
+	for _, entry := range c.snapshot() {
 		if entry.IsProgram() {
 			if _, ok := programGroups[entry.GetProgramName()]; !ok {
 				programGroups[entry.GetProgramName()] = entry.GetProgramName()
@@ -212,13 +247,13 @@ func (c *Config) GetGroups() []string {
 }
 
 func (c *Config) GetGroupProgram(group string) []string {
-	for _, entry := range c.entries {
+	for _, entry := range c.snapshot() {
 		if entry.IsGroup() && entry.GetGroupName() == group {
 			return entry.GetPrograms()
 		}
 	}
 
-	for _, entry := range c.entries {
+	for _, entry := range c.snapshot() {
 		if entry.IsProgram() && entry.GetProgramName() == group {
 			return []string{group}
 		}
@@ -227,7 +262,7 @@ func (c *Config) GetGroupProgram(group string) []string {
 }
 
 func (c *Config) GetProgramGroup(program string) string {
-	for _, entry := range c.entries {
+	for _, entry := range c.snapshot() {
 		if entry.IsGroup() && entry.ContainProgram(program) {
 			return entry.GetGroupName()
 		}
@@ -324,33 +359,33 @@ func toRegexp(pattern string) string {
 
 // GetUnixHTTPServer returns unix_http_server configuration section
 func (c *Config) GetUnixHTTPServer() (*Entry, bool) {
-	entry, ok := c.entries["unix_http_server"]
+	entry, ok := c.GetEntry("unix_http_server")
 
 	return entry, ok
 }
 
 // GetSupervisord returns "supervisord" configuration section
 func (c *Config) GetSupervisord() (*Entry, bool) {
-	entry, ok := c.entries["supervisord"]
+	entry, ok := c.GetEntry("supervisord")
 	return entry, ok
 }
 
 // GetInetHTTPServer returns inet_http_server configuration section
 func (c *Config) GetInetHTTPServer() (*Entry, bool) {
-	entry, ok := c.entries["inet_http_server"]
+	entry, ok := c.GetEntry("inet_http_server")
 	return entry, ok
 }
 
 // GetSupervisorctl returns "supervisorctl" configuration section
 func (c *Config) GetSupervisorctl() (*Entry, bool) {
-	entry, ok := c.entries["supervisorctl"]
+	entry, ok := c.GetEntry("supervisorctl")
 	return entry, ok
 }
 
 // GetEntries returns configuration entries by filter
 func (c *Config) GetEntries(filterFunc func(entry *Entry) bool) []*Entry {
 	result := make([]*Entry, 0)
-	for _, entry := range c.entries {
+	for _, entry := range c.snapshot() {
 		if filterFunc(entry) {
 			result = append(result, entry)
 		}
@@ -361,7 +396,7 @@ func (c *Config) GetEntries(filterFunc func(entry *Entry) bool) []*Entry {
 // GetAllEntries returns all configuration entries
 func (c *Config) GetAllEntries() []*Entry {
 	result := make([]*Entry, 0)
-	for _, entry := range c.entries {
+	for _, entry := range c.snapshot() {
 		result = append(result, entry)
 	}
 	return result
@@ -373,6 +408,8 @@ func (c *Config) AddEntry(entry *Entry) (*Entry, bool) {
 	if entry.IsProgram() {
 		name = entry.GetProgramName()
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if existingEntry, ok := c.entries[name]; !ok || !existingEntry.IsSame(entry) {
 		c.entries[name] = entry
 		return entry, true
@@ -381,6 +418,8 @@ func (c *Config) AddEntry(entry *Entry) (*Entry, bool) {
 }
 
 func (c *Config) RemoveEntry(name string) (*Entry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if existingEntry, ok := c.entries[name]; ok {
 		delete(c.entries, name)
 		return existingEntry, true
@@ -389,6 +428,8 @@ func (c *Config) RemoveEntry(name string) (*Entry, bool) {
 }
 
 func (c *Config) GetEntry(name string) (*Entry, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	entry, ok := c.entries[name]
 	return entry, ok
 }
@@ -397,7 +438,7 @@ func (c *Config) GetProgramEntriesInGroup(group string) []*Entry {
 	programs := c.GetGroupProgram(group)
 	result := make([]*Entry, 0)
 	for _, program := range programs {
-		if entry, ok := c.entries[program]; ok && entry.IsProgram() {
+		if entry, ok := c.GetEntry(program); ok && entry.IsProgram() {
 			result = append(result, entry)
 		}
 	}
@@ -436,7 +477,7 @@ func (c *Config) GetProgramNames() []string {
 
 // GetProgram returns the program configuration entry or nil
 func (c *Config) GetProgram(name string) *Entry {
-	for _, entry := range c.entries {
+	for _, entry := range c.snapshot() {
 		if entry.IsProgram() && entry.GetProgramName() == name {
 			return entry
 		}
@@ -446,7 +487,7 @@ func (c *Config) GetProgram(name string) *Entry {
 
 // GetBool gets value of key as bool
 func (c *Entry) GetBool(key string, defValue bool) bool {
-	value, ok := c.keyValues[key]
+	value, ok := c.value(key)
 
 	if ok {
 		b, err := strconv.ParseBool(value)
@@ -459,7 +500,7 @@ func (c *Entry) GetBool(key string, defValue bool) bool {
 
 // HasParameter checks if key (parameter) has value
 func (c *Entry) HasParameter(key string) bool {
-	_, ok := c.keyValues[key]
+	_, ok := c.value(key)
 	return ok
 }
 
@@ -473,7 +514,7 @@ func toInt(s string, factor int, defValue int) int {
 
 // GetInt gets value of the key as int
 func (c *Entry) GetInt(key string, defValue int) int {
-	value, ok := c.keyValues[key]
+	value, ok := c.value(key)
 
 	if ok {
 		return toInt(value, 1, defValue)
@@ -556,7 +597,7 @@ func parseEnvFiles(s string) *map[string]string {
 //
 //	environment = A="env 1",B="this is a test"
 func (c *Entry) GetEnv(key string) []string {
-	value, ok := c.keyValues[key]
+	value, ok := c.value(key)
 	result := make([]string, 0)
 
 	if ok {
@@ -581,7 +622,7 @@ func (c *Entry) GetEnv(key string) []string {
 // cat global.env
 // varA=valueA
 func (c *Entry) GetEnvFromFiles(key string) []string {
-	value, ok := c.keyValues[key]
+	value, ok := c.value(key)
 	result := make([]string, 0)
 
 	if ok {
@@ -601,7 +642,7 @@ func (c *Entry) GetEnvFromFiles(key string) []string {
 
 // GetString returns value of the key as a string
 func (c *Entry) GetString(key string, defValue string) string {
-	s, ok := c.keyValues[key]
+	s, ok := c.value(key)
 
 	if ok {
 		env := NewStringExpression("here", c.ConfigDir)
@@ -620,7 +661,7 @@ func (c *Entry) GetString(key string, defValue string) string {
 
 // GetStringExpression returns value of key as a string and attempts to parse it with StringExpression
 func (c *Entry) GetStringExpression(key string, defValue string) string {
-	s, ok := c.keyValues[key]
+	s, ok := c.value(key)
 	if !ok || s == "" {
 		return defValue
 	}
@@ -649,7 +690,7 @@ func (c *Entry) GetStringExpression(key string, defValue string) string {
 
 // GetStringArray gets string value and split it with "sep" to slice
 func (c *Entry) GetStringArray(key string, sep string) []string {
-	s, ok := c.keyValues[key]
+	s, ok := c.value(key)
 
 	if ok {
 		result := make([]string, 0)
@@ -669,7 +710,7 @@ func (c *Entry) GetStringArray(key string, sep string) []string {
 //	logSize=1KB
 //	logSize=1024
 func (c *Entry) GetBytes(key string, defValue int) int {
-	v, ok := c.keyValues[key]
+	v, ok := c.value(key)
 
 	if ok {
 		if len(v) > 2 {
@@ -799,7 +840,7 @@ func (c *Config) parseProgram(cfg *ini.Ini) []string {
 // String converts configuration to the string
 func (c *Config) String() string {
 	buf := bytes.NewBuffer(make([]byte, 0))
-	for _, v := range c.entries {
+	for _, v := range c.snapshot() {
 		fmt.Fprintf(buf, "[%s]\n", v.Name)
 		fmt.Fprintf(buf, "%s\n", v.String())
 	}
@@ -808,6 +849,8 @@ func (c *Config) String() string {
 
 // RemoveProgram removes program entry by its name
 func (c *Config) RemoveProgram(programName string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	delete(c.entries, programName)
 }
 
@@ -823,9 +866,11 @@ func (c *Config) Sub(other *Config) (*ConfigSubResult, error) {
 		ChangedPrograms: make([]string, 0),
 	}
 
+	mine, others := c.snapshot(), other.snapshot()
+
 	// Compare the new group entries with the old group entries to find out which groups are added, changed
-	for key, myEntry := range c.entries {
-		otherEntry, ok := other.entries[key]
+	for key, myEntry := range mine {
+		otherEntry, ok := others[key]
 		if !ok {
 			if myEntry.IsGroup() {
 				result.AddedGroups = append(result.AddedGroups, myEntry.GetGroupName())
@@ -848,8 +893,8 @@ func (c *Config) Sub(other *Config) (*ConfigSubResult, error) {
 
 	}
 
-	for key, otherEntry := range other.entries {
-		if _, ok := c.entries[key]; !ok {
+	for key, otherEntry := range others {
+		if _, ok := mine[key]; !ok {
 			if otherEntry.IsGroup() {
 				result.RemovedGroups = append(result.RemovedGroups, otherEntry.GetGroupName())
 			} else if otherEntry.IsProgram() {
@@ -872,7 +917,7 @@ func (c *Config) Clone(other *Config) *Config {
 		configFile: c.configFile,
 		entries:    make(map[string]*Entry),
 	}
-	for k, v := range c.entries {
+	for k, v := range c.snapshot() {
 		clone.entries[k] = v.Clone()
 	}
 	return clone

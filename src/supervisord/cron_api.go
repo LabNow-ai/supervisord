@@ -160,6 +160,27 @@ func (spec *cronJobSpec) render(name string) string {
 	return content
 }
 
+// writeFileAtomic never leaves a partly written file behind. The temporary name
+// must not contain ".conf", which the [include] pattern would match.
+func writeFileAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".cron-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name()) // no-op once renamed
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
 // loadEntry reads the configuration back and checks the job survived unchanged,
 // which also proves the file is covered by [include] and will survive a restart.
 func (ca *CronAPI) loadEntry(name string, spec *cronJobSpec) (*config.Entry, error) {
@@ -178,18 +199,28 @@ func (ca *CronAPI) loadEntry(name string, spec *cronJobSpec) (*config.Entry, err
 	return entry, nil
 }
 
-// replaceProgram swaps one program without touching any other one.
-// The caller must hold supervisor.lock.
-func (ca *CronAPI) replaceProgram(name string, entry *config.Entry) {
+// applyJob creates a job, or updates it in place so that a run in progress is not
+// interrupted. No other program is touched. The caller must hold supervisor.lock.
+func (ca *CronAPI) applyJob(name string, entry *config.Entry) {
+	s := ca.supervisor
+	if proc := s.procMgr.Find(name); proc != nil {
+		proc.UpdateConfig(entry)
+		// after a reload the active configuration may hold another object
+		s.activeConfig.AddEntry(proc.Config())
+		s.procMgr.Reschedule(name)
+		return
+	}
+	s.activeConfig.AddEntry(entry)
+	s.procMgr.CreateProcess(s.GetSupervisorID(), entry)
+}
+
+// removeJob stops and forgets a job. The caller must hold supervisor.lock.
+func (ca *CronAPI) removeJob(name string) {
 	s := ca.supervisor
 	if old := s.procMgr.Remove(name); old != nil {
 		old.Stop(true)
 	}
 	s.activeConfig.RemoveProgram(name)
-	if entry != nil {
-		s.activeConfig.AddEntry(entry)
-		s.procMgr.CreateProcess(s.GetSupervisorID(), entry)
-	}
 }
 
 func (ca *CronAPI) put(w http.ResponseWriter, r *http.Request) {
@@ -224,7 +255,7 @@ func (ca *CronAPI) put(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, fmt.Errorf("%q is defined elsewhere and not managed by this API", name))
 		return
 	}
-	if err := os.WriteFile(path, []byte(spec.render(name)), 0o600); err != nil {
+	if err := writeFileAtomic(path, []byte(spec.render(name))); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -232,14 +263,14 @@ func (ca *CronAPI) put(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// roll back
 		if existed {
-			_ = os.WriteFile(path, previous, 0o600)
+			_ = writeFileAtomic(path, previous)
 		} else {
 			_ = os.Remove(path)
 		}
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	ca.replaceProgram(name, entry)
+	ca.applyJob(name, entry)
 	log.WithFields(log.Fields{"program": name, "cron": spec.Schedule}).Info("cron job saved through API")
 	writeJSON(w, http.StatusOK, map[string]bool{"success": true})
 }
@@ -263,7 +294,7 @@ func (ca *CronAPI) delete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, fmt.Errorf("cannot delete job %q: %w", name, err))
 		return
 	}
-	ca.replaceProgram(name, nil)
+	ca.removeJob(name)
 	log.WithFields(log.Fields{"program": name}).Info("cron job deleted through API")
 	writeJSON(w, http.StatusOK, map[string]bool{"success": true})
 }

@@ -4,6 +4,7 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
+	"supervisord/config"
 )
 
 // CronSchedule returns the cron expression of the program, "" if not scheduled
@@ -13,6 +14,27 @@ func (p *Process) CronSchedule() string {
 
 func (p *Process) isCronProgram() bool {
 	return p.config.IsProgram() && p.CronSchedule() != ""
+}
+
+// restartOnChange restarts the program after its files changed. An idle cron
+// program is left alone, the next tick picks up the new files.
+func (p *Process) restartOnChange() {
+	if p.isCronProgram() && !p.isStarting() && !p.IsRunning() {
+		return
+	}
+	p.Stop(true)
+	p.Start(true)
+}
+
+// UpdateConfig replaces the settings of the program in place. A run in progress
+// continues, the new settings apply from the next start.
+func (p *Process) UpdateConfig(entry *config.Entry) {
+	p.config.Update(entry)
+}
+
+// Config returns the configuration entry the program was created with
+func (p *Process) Config() *config.Entry {
+	return p.config
 }
 
 // RunScheduled starts one run of a cron program. It returns false if the run

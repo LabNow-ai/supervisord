@@ -15,7 +15,8 @@ builds:
     ldflags:
       - "-s -w"
     flags:
-      - -tags=release
+      - -tags=release,nethttpomithttp2
+      - -trimpath
     goos:
       - linux
       - darwin
@@ -36,7 +37,8 @@ builds:
     ldflags:
       - "-s -w -linkmode external -extldflags -static"
     flags:
-      - -tags=release
+      - -tags=release,nethttpomithttp2
+      - -trimpath
     goos:
       - linux
     goarch:

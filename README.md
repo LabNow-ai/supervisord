@@ -62,7 +62,6 @@ For a scheduled program, add `cron`:
 command=/app/backup.sh
 cron=0 2 * * *
 cron_timeout=600
-autostart=false
 ```
 
 To run as a daemon with the Web UI and HTTP control API, enable an HTTP server:
