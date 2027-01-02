@@ -1,14 +1,17 @@
 # `supervisord` Configuration Guidelines
 
 
-Download a prebuilt binary from the [GitHub Releases page](https://github.com/LabNow-ai/supervisord/releases), or build it on Linux with Go 1.22 or newer:
+Download a prebuilt binary from the [GitHub Releases page](https://github.com/LabNow-ai/supervisord/releases), or build it on Linux with the Go version declared in `src/supervisord/go.mod` or newer:
 
 ```shell
 go mod tidy
-GOOS=linux go build -tags release -a -ldflags "-linkmode external -extldflags -static" -o supervisord
+GOOS=linux CGO_ENABLED=0 go build -tags release,nethttpomithttp2 -trimpath -ldflags "-s -w" -o supervisord
 ```
 
-Optionally, use [UPX](https://upx.github.io/) to reduce the executable size.
+Released Linux binaries and the Docker image are compressed with [UPX](https://upx.github.io/) (`--best`).
+To do the same for your own build run `upx --best supervisord`. A compressed binary is about a third of the
+size but takes some tens of milliseconds longer on every start, including each `ctl` call. Build the image with
+`--build-arg ENABLE_UPX=false` to skip compression.
 
 ## Starting supervisord
 
@@ -23,14 +26,19 @@ EOF
 ./supervisord -c supervisor.conf
 ```
 
-The configuration file is autodetected in the following order:
+When no configuration file is specified with `-c` or `--configuration`, supervisord
+searches for one in this order:
 
-1. `$CWD/supervisord.conf`
-2. `$CWD/etc/supervisord.conf`
+1. `./supervisord.ini`
+2. `./etc/supervisord.conf`
 3. `/etc/supervisord.conf`
-4. `/etc/supervisor/supervisord.conf` (since Supervisor 3.3.0)
-5. `../etc/supervisord.conf`, relative to the executable
-6. `../supervisord.conf`, relative to the executable
+4. `/etc/supervisor/supervisord.conf`
+5. `../etc/supervisord.conf`
+6. `../supervisord.conf`
+7. `./supervisord.conf`
+
+Relative paths in this list are resolved from the current working directory, not
+the executable's directory. The first existing file is used.
 
 Show the installed binary version with:
 
@@ -52,6 +60,8 @@ Following parameters configured in "supervisord" section:
 - **identifier**. Identifier of this supervisord instance. Required if there is more than one supervisord run on one machine in same namespace.
 
 ## HTTP server and daemon mode
+
+`/log/<program>/` serves the log files of that program (including rotated ones) and no other file of the directory. Devices such as `/dev/stdout` are not exposed.
 
 The HTTP server can use a Unix domain socket or TCP. Basic authentication is optional.
 
@@ -192,7 +202,9 @@ Examples:
 
 - **`cron`** is the schedule expression. An invalid schedule prevents that program from being registered.
 - **`cron_timeout`** is a maximum run duration in seconds, counted from the trigger. `0` means unlimited. Expiration stops the current run.
-- **`autostart`** defaults to the normal program default. Set it to `false` if scheduled runs should not also start once when supervisord starts.
+- **`autostart`** defaults to `false` for cron programs. With `autostart=true` the program also runs once when supervisord starts; a reload does not run it again unless its settings changed.
+- **`stopasgroup`** (and therefore `killasgroup`) defaults to `true` for cron programs, so `cron_timeout` and `stop` also end the children of a shell script.
+- Bulk starts (`start all`, `start group:*`, start group) skip cron programs. Name a program to start it by hand.
 - **`startsecs`** defaults to `0` for cron programs, so a short successful run is not treated as a start failure.
 - **`autorestart`** defaults to `false` for cron programs. Failed runs wait for the next scheduled trigger unless `autorestart=true` or another explicit value is configured.
 - A new trigger is skipped when the previous run is still starting or running.
@@ -256,7 +268,7 @@ The JSON fields are:
 
 Job names contain at most 64 characters, start with an ASCII letter or digit, and may contain only ASCII letters, digits, `_`, or `-` (matching `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`). API-created files are named `cron-<name>.conf` in `cron_conf_dir` and contain a `[program:<name>]` section with `autostart=false`, `autorestart=false`, `startsecs=0`, and `cron_timeout=<timeout>`.
 
-API validation rejects missing or invalid schedules and commands, negative or control-character-containing values, interpolation expressions containing `%(...)`, and names that conflict with an existing non-API program. Creating or updating a job replaces only the matching API-managed program; other programs remain unchanged.
+API validation rejects missing or invalid schedules and commands, negative or control-character-containing values, interpolation expressions containing `%(...)`, and names that conflict with an existing non-API program. Creating or updating a job affects only the matching API-managed program. An update does not interrupt a run in progress; the new settings apply from the next run.
 
 Delete a job:
 

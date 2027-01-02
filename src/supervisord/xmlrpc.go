@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 
@@ -241,14 +240,13 @@ func (p *XMLRPC) startHTTPServer(user string, password string, protocol string, 
 			continue
 		}
 
-		filePath := c.GetString("stdout_logfile", "")
-		if filePath == "" {
+		logs, ok := newLogFileSystem(c.GetStringExpression("stdout_logfile", ""), c.GetStringExpression("stderr_logfile", ""))
+		if !ok {
 			continue
 		}
-		dir := filepath.Dir(filePath)
 		prefix := "/log/" + realName + "/"
 		mux.Handle(prefix, newHTTPBasicAuth(user, password,
-			http.StripPrefix(prefix, http.FileServer(http.Dir(dir)))))
+			http.StripPrefix(prefix, http.FileServer(logs))))
 	}
 
 	listener, err := p.createListener(protocol, listenAddr, s)

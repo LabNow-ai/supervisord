@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -291,6 +292,11 @@ func (s *Supervisor) StartProcess(r *http.Request, args *StartProcessArgs, reply
 		return faults.NewFault(faults.BadName, fmt.Sprintf("no process named %s", args.Name))
 	}
 
+	// "group:*" starts services only, a cron program has to be named explicitly
+	if strings.HasSuffix(args.Name, "*") {
+		procs = slices.DeleteFunc(procs, func(p *process.Process) bool { return p.CronSchedule() != "" })
+	}
+
 	for _, proc := range procs {
 		if proc.IsRunning() && len(procs) == 1 {
 			reply.Success = false
@@ -320,13 +326,16 @@ func (s *Supervisor) StartAllProcesses(r *http.Request, args *struct {
 	finishedProcCh := make(chan *process.Process)
 
 	n := s.procMgr.AsyncForEachProcess(func(proc *process.Process) {
-		if !proc.IsRunning() {
+		if proc.CronSchedule() == "" && !proc.IsRunning() {
 			proc.Start(args.Wait)
 		}
 	}, finishedProcCh)
 
 	for range n {
 		proc, _ := <-finishedProcCh
+		if proc.CronSchedule() != "" {
+			continue // not started by a bulk start
+		}
 		reply.ProcessStatuses = append(reply.ProcessStatuses, types.ProcessStatus{
 			Name:        proc.GetName(),
 			Group:       proc.GetGroup(),
@@ -343,14 +352,14 @@ func (s *Supervisor) StartProcessGroup(r *http.Request, args *StartProcessArgs, 
 	finishedProcCh := make(chan *process.Process)
 
 	n := s.procMgr.AsyncForEachProcess(func(proc *process.Process) {
-		if proc.GetGroup() == args.Name {
+		if proc.GetGroup() == args.Name && proc.CronSchedule() == "" {
 			proc.Start(args.Wait)
 		}
 	}, finishedProcCh)
 
 	for range n {
 		proc, _ := <-finishedProcCh
-		if proc.GetGroup() == args.Name && !proc.IsRunning() {
+		if proc.GetGroup() == args.Name && proc.CronSchedule() == "" && !proc.IsRunning() {
 			reply.ProcessStatuses = append(reply.ProcessStatuses, types.ProcessStatus{
 				Name:        proc.GetName(),
 				Group:       proc.GetGroup(),
@@ -564,7 +573,11 @@ func (s *Supervisor) Reload(action ReloadAction) error {
 			program := prevEntry.GetProgramName()
 			if newEntry, ok := newConfig.GetEntry(program); !ok || !newEntry.IsProgram() || !prevEntry.IsSame(newEntry) {
 				log.WithFields(log.Fields{"program": program}).Info("the program is removed/changed and will be stopped")
-				s.activeConfig.RemoveProgram(program)
+				// s.activeConfig is already the new one: only forget deleted programs,
+				// a changed program must stay there to be recreated below
+				if !ok || !newEntry.IsProgram() {
+					s.activeConfig.RemoveProgram(program)
+				}
 				proc := s.procMgr.Remove(program)
 				if proc != nil {
 					proc.Stop(false)

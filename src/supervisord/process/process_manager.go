@@ -84,7 +84,8 @@ func (pm *Manager) CreateProcess(supervisorID string, config *config.Entry) *Pro
 // StartAutoStartPrograms starts all programs that set as should be autostarted
 func (pm *Manager) StartAutoStartPrograms() {
 	pm.ForEachProcess(func(proc *Process) {
-		if proc.isAutoStart() {
+		// this also runs on every reload: autostart means "once" for a cron program
+		if proc.isAutoStart() && !(proc.isCronProgram() && proc.runID.Load() > 0) {
 			proc.Start(false)
 		}
 	})
@@ -116,6 +117,15 @@ func (pm *Manager) scheduleLocked(name string, proc *Process) {
 		return
 	}
 	log.WithFields(log.Fields{"program": name, "cron": spec}).Info("program scheduled")
+}
+
+// Reschedule applies the current cron expression of a program
+func (pm *Manager) Reschedule(name string) {
+	pm.lock.Lock()
+	defer pm.lock.Unlock()
+	if proc, ok := pm.procs[name]; ok {
+		pm.scheduleLocked(name, proc)
+	}
 }
 
 // NextRun returns the next scheduled activation of a program

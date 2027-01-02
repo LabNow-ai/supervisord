@@ -527,7 +527,8 @@ func (p *Process) getStartRetries() int32 {
 }
 
 func (p *Process) isAutoStart() bool {
-	return p.config.GetBool("autostart", true)
+	// a cron program runs on its schedule only, unless autostart is set explicitly
+	return p.config.GetBool("autostart", !p.isCronProgram())
 }
 
 // GetPriority returns program priority (as it set in config) with default value of 999
@@ -764,8 +765,7 @@ func (p *Process) setProgramRestartChangeMonitor(programPath string) {
 			} else if len(s) > 0 {
 				p.sendSignals(strings.Fields(s), true, stopWaitSecs)
 			} else {
-				p.Stop(true)
-				p.Start(true)
+				p.restartOnChange()
 			}
 
 		})
@@ -791,8 +791,7 @@ func (p *Process) setProgramRestartChangeMonitor(programPath string) {
 			} else if len(s) > 0 {
 				p.sendSignals(strings.Fields(s), true, stopWaitSecs)
 			} else {
-				p.Stop(true)
-				p.Start(true)
+				p.restartOnChange()
 			}
 		})
 	}
@@ -1417,7 +1416,9 @@ func (p *Process) Stop(wait bool) {
 	sigs := strings.Fields(p.config.GetString("stopsignal", "TERM"))
 	waitsecs := p.config.GetInt("stopwaitsecs", 10)
 	killwaitsecs := p.config.GetInt("killwaitsecs", 2)
-	stopasgroup := p.config.GetBool("stopasgroup", false)
+	// a cron job is often a shell script: stop its children too by default,
+	// a survivor would keep the run "active" and block later ones
+	stopasgroup := p.config.GetBool("stopasgroup", p.isCronProgram())
 	killasgroup := p.config.GetBool("killasgroup", stopasgroup)
 	if stopasgroup && !killasgroup {
 		log.WithFields(log.Fields{"program": p.GetName()}).Error("Cannot set stopasgroup=true and killasgroup=false")

@@ -15,7 +15,8 @@ builds:
     ldflags:
       - "-s -w"
     flags:
-      - -tags=release
+      - -tags=release,nethttpomithttp2
+      - -trimpath
     goos:
       - linux
       - darwin
@@ -24,7 +25,6 @@ builds:
       - amd64
       - arm64
       - arm
-      - 386
     goarm:
       - "6"
       - "7"
@@ -36,7 +36,8 @@ builds:
     ldflags:
       - "-s -w -linkmode external -extldflags -static"
     flags:
-      - -tags=release
+      - -tags=release,nethttpomithttp2
+      - -trimpath
     goos:
       - linux
     goarch:
@@ -80,7 +81,13 @@ release:
   prerelease: auto
   name_template: "{{.ProjectName}}-v{{.Version}}"
 
+# Needs "upx" on PATH (installed in CI); goreleaser only warns and skips if it is missing.
+# Linux only: UPX output does not run reliably on macOS and trips antivirus on Windows.
 upx:
-  - enabled: false
+  - enabled: true
     ids:
+      - dynamic
       - static
+    goos:
+      - linux
+    compress: best  # NRV: LZMA is smaller but makes every start several times slower
