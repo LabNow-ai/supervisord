@@ -25,7 +25,6 @@ builds:
       - amd64
       - arm64
       - arm
-      - 386
     goarm:
       - "6"
       - "7"
